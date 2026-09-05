@@ -14,7 +14,7 @@ import type { TextureFactory } from '../gen/texgen';
 import type { PhysicsWorld } from '../player/physics';
 import { plasterRecipe, roofMetalRecipe, woodPlankRecipe, brickRecipe, strawRecipe } from '../materials/buildings';
 import { buildContactDecals, installSunShadowFit, type ShadowCaster } from './bld-shadow';
-import { sunDirectionFor, useSkyEnv } from './sky';
+import { skyFillLift, sunDirectionFor, useSkyEnv } from './sky';
 import { parseBootParams } from '../core/settings';
 
 // Village + farm placement. Every building and prop merges into one mesh per
@@ -35,6 +35,13 @@ interface Placement {
 export interface BuiltWorld {
   group: THREE.Group;
   lootSpots: THREE.Vector3[];
+  /**
+   * Ground footprint of every building and prop (the same list the contact
+   * decals are built from). Vegetation plants nothing inside them: a grass
+   * card standing in a barn wall reads as a translucent wall, and the
+   * 4.7 m/texel vegetation mask cannot resolve a wall line.
+   */
+  footprints: ShadowCaster[];
 }
 
 // The coastal road polyline, mirrored from terraingen's ROAD_PATHS[0]. Keeping
@@ -276,7 +283,11 @@ function roadSideFence(sink: PropSink, hf: Heightfield, x0: number, x1: number, 
  * placed deliberately and are what the poses are pointed at.
  */
 const EYEPOINTS: [number, number][] = [
-  [-20, 82], [40, 60], [18, 78], [-50, -100], [-90, 108],
+  // Only CAMERA positions belong here: an entry deletes every prop within
+  // 5-6.5 m of it in every mode. house-close's (30,76) is deliberately absent
+  // (nothing sits within 5 m of it, and listing it would delete the haystack
+  // at (30,70) for every player); a pose's look-AT point never belongs here.
+  [-20, 82], [40, 60], [18, 78], [72, 98], [-50, -100], [-90, 108],
   [0, 95], [10, 95], [30, 120], [120, 200], [160, 300],
 ];
 
@@ -562,11 +573,13 @@ export function buildSettlements(
   };
 
   const sunL = sunDirectionFor(parseBootParams().timeOfDay);
-  const plasterMat = factory.standard(plasterRecipe, { envMapIntensity: 0.72, vertexColors: true });
-  const roofMat = factory.standard(roofMetalRecipe, { envMapIntensity: 1.05, vertexColors: true });
-  const woodMat = factory.standard(woodPlankRecipe, { envMapIntensity: 0.62, vertexColors: true });
-  const brickMat = factory.standard(brickRecipe, { envMapIntensity: 0.58, vertexColors: true });
-  const strawMat = factory.standard(strawRecipe, { envMapIntensity: 0.72, vertexColors: true });
+  // envMapIntensity x1.35 across the kit (grounding pass): the sky probe is
+  // the directional half of the shade-side fill, see addShadeFill.
+  const plasterMat = factory.standard(plasterRecipe, { envMapIntensity: 0.97, vertexColors: true });
+  const roofMat = factory.standard(roofMetalRecipe, { envMapIntensity: 1.42, vertexColors: true });
+  const woodMat = factory.standard(woodPlankRecipe, { envMapIntensity: 0.84, vertexColors: true });
+  const brickMat = factory.standard(brickRecipe, { envMapIntensity: 0.78, vertexColors: true });
+  const strawMat = factory.standard(strawRecipe, { envMapIntensity: 0.97, vertexColors: true });
   for (const m of [plasterMat, roofMat, woodMat, brickMat, strawMat]) {
     // Metal keeps a little more of its sheen at range than the dielectrics; it
     // is the one surface in the kit whose whole identity is the highlight.
@@ -665,7 +678,7 @@ export function buildSettlements(
   }
   installSunShadowFit(group);
 
-  return { group, lootSpots };
+  return { group, lootSpots, footprints: casters };
 }
 
 /**
@@ -740,8 +753,18 @@ function addGlassSheen(mat: THREE.MeshStandardMaterial): void {
 
 function addShadeFill(mat: THREE.MeshStandardMaterial, sunL: THREE.Vector3, roughFar: number): void {
   mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uFillSky = { value: new THREE.Color(0.260, 0.310, 0.440) };
-    shader.uniforms.uFillGnd = { value: new THREE.Color(0.135, 0.115, 0.068) };
+    // Grounding pass (2026-09-06), x2.2 on both stops. Measured on the
+    // house-close capture: a plaster wall in shade sat at 0.31 of the lit
+    // wall in display bytes and a barrel's shade side at 0.37 of its lit
+    // side, against a reference that measures a clear-sky shadow at ~0.60.
+    // An in-page sweep put fill x2.3 at 0.46 on the barrel with the lit
+    // faces moving under 2%; the rest of the gap is the env raise below.
+    // Scaled with the skylight so a ?tod= change moves this lane with the
+    // terrain's skyAmbientFor instead of leaving an afternoon fill on a dawn
+    // field; identity at the 16:30 review time the numbers were measured at.
+    const lift = skyFillLift(parseBootParams().timeOfDay);
+    shader.uniforms.uFillSky = { value: new THREE.Color(0.572, 0.682, 0.968).multiplyScalar(lift) };
+    shader.uniforms.uFillGnd = { value: new THREE.Color(0.297, 0.253, 0.150).multiplyScalar(lift) };
     shader.uniforms.uSunL = { value: sunL.clone() };
     // Extinction coefficient for the extra in-scatter, quadratic like the
     // terrain's: 1 - exp(-(d*k)^2). At k = 0.0031 a 250 m wall sits ~46% blended
@@ -808,5 +831,5 @@ function addShadeFill(mat: THREE.MeshStandardMaterial, sunL: THREE.Vector3, roug
         #endif`
       );
   };
-  mat.customProgramCacheKey = () => 'bld-shadefill-3';
+  mat.customProgramCacheKey = () => 'bld-shadefill-4';
 }

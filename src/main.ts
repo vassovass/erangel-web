@@ -4,7 +4,8 @@ import { createRenderer } from './core/renderer';
 import { Input } from './core/input';
 import { parseBootParams, quality } from './core/settings';
 import { TextureFactory } from './gen/texgen';
-import { Heightfield } from './gen/terraingen';
+import { Heightfield, terrainSurfaceY } from './gen/terraingen';
+import { vmLink } from './weapons/vm-link';
 import { Terrain } from './world/terrain';
 import { createAtmosphere, createFog } from './world/sky';
 import { createWater } from './world/water';
@@ -83,7 +84,7 @@ async function boot(): Promise<void> {
 
   await progress(92, 'vegetation');
   if (!off.has('veg')) {
-    const vegetation = new Vegetation(hf, camera, physics, (params.seedOverride ?? WORLD_SEED) + 5000);
+    const vegetation = new Vegetation(hf, camera, physics, (params.seedOverride ?? WORLD_SEED) + 5000, built.footprints);
     scene.add(vegetation.group);
     engine.add(vegetation);
   }
@@ -94,6 +95,8 @@ async function boot(): Promise<void> {
     post = new PostPipeline(renderer, scene, camera);
     post.setSize(window.innerWidth, window.innerHeight);
     engine.pipeline = post;
+    // Capture-harness hook: A/B a post effect in-page without a reboot.
+    window.__PIPE__ = post;
   }
   // Dynamic resolution holds the frame-rate floor by trading pixels, which on
   // this GPU is the only lever that does not delete content. Review captures
@@ -112,67 +115,168 @@ async function boot(): Promise<void> {
   const urlq = new URLSearchParams(location.search);
 
   if (params.mode === 'shot' && params.shot) {
-    const pose = findPose(params.shot);
-    if (!pose) throw new Error(`Unknown shot pose '${params.shot}'`);
-    applyPose(camera, hf, pose);
-    signalReadyAfter(40, renderer);
-    // Re-pose without a reload: capture.mjs boots once per cycle and calls this.
-    (window as unknown as Record<string, unknown>).__APPLY_POSE__ = (name: string) => {
-      const p = findPose(name);
-      if (!p) return false;
-      window.__SHOT_READY__ = undefined;
-      applyPose(camera, hf, p);
-      signalReadyAfter(30, renderer);
-      return true;
+    if (!findPose(params.shot)) throw new Error(`Unknown shot pose '${params.shot}'`);
+
+    // ---- Per-pose STAGING, run on every apply. ---------------------------
+    // capture.mjs boots the world ONCE per cycle and re-poses in-page, so a
+    // pose's subject (the viewmodel, the muzzle flash, a bot squad) has to be
+    // staged by the re-pose path, not only by whichever pose happened to boot.
+    // The first gauntlet lost four of its eight pairs to exactly that: after a
+    // terrain boot, weapon-hip/weapon-ads re-posed with no rig, bots-mid with
+    // no bots (and its readiness flag fired before the character module had
+    // even loaded), and house-close was aimed at a field. Readiness is now
+    // signalled only after the pose's async staging has finished.
+    const fakePlayer = {
+      ads: params.shot === 'weapon-ads',
+      speed2D: 0,
+      isSprinting: false,
+      yaw: 0,
+      pitch: 0,
+    } as unknown as PlayerController;
+    const staged = new THREE.Group();
+    staged.name = 'shot-stage';
+    scene.add(staged);
+    let epoch = 0;
+    let frameNo = 0;
+    let flashAt = -1;
+    const muzzle = new THREE.Vector3();
+    const camEuler = new THREE.Euler();
+    let charGen: typeof import('./gen/charactergen') | null = null;
+    const rigs: import('./gen/charactergen').CharacterRig[] = [];
+    // The rig and the combat FX are built on the FIRST weapon pose, not at
+    // boot: CombatFX carries two point lights, and a scene with point lights
+    // compiles every material into a different shader permutation, so a
+    // terrain capture must never have them in the scene at all. The rig also
+    // pays its vertex-AO bake at construction.
+    let vm: Viewmodel | null = null;
+    let fx: CombatFX | null = null;
+
+    const syncFake = (name: string) => {
+      camEuler.setFromQuaternion(camera.quaternion, 'YXZ');
+      fakePlayer.yaw = camEuler.y;
+      fakePlayer.pitch = camEuler.x;
+      fakePlayer.ads = name === 'weapon-ads';
     };
 
-    // Combat-visual streams: weapon poses carry the viewmodel; bots-mid poses a squad.
-    if (params.shot.startsWith('weapon-')) {
-      const fakeEuler = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
-      const fakePlayer = {
-        ads: params.shot === 'weapon-ads',
-        speed2D: 0,
-        isSprinting: false,
-        yaw: fakeEuler.y,
-        pitch: fakeEuler.x,
-      } as unknown as import('./player/controller').PlayerController;
-      const vm = new Viewmodel(camera, factory, fakePlayer, null as unknown as Weapon);
-      engine.add(vm);
-      if (params.shot === 'weapon-hip') {
-        const fx = new CombatFX(camera);
+    // A squad posed RELATIVE to the camera, on the ground, with a line-of-sight
+    // check against the settlement colliders and the terrain: a bot the camera
+    // cannot see is not a bot in the frame, whatever the pose name promises.
+    const stageBots = async (myEpoch: number) => {
+      if (!charGen) charGen = await import('./gen/charactergen');
+      if (myEpoch !== epoch) return;
+      const { buildCharacter, poseCharacter } = charGen;
+      const fwd = new THREE.Vector3();
+      camera.getWorldDirection(fwd);
+      fwd.y = 0;
+      fwd.normalize();
+      const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+      // Mesh convention (charactergen faces +Z; navigation.ts derives yaw as
+      // atan2(dirX, dirZ)): this is the yaw that faces AWAY down the view
+      // axis, so a relative yaw of PI turns a bot toward the lens.
+      const camYaw = Math.atan2(fwd.x, fwd.z);
+      // [forward m, lateral m, yaw rel. to the view axis (0 = facing away
+      //  from the lens, PI = facing it), speed01, crouch]
+      // Close enough to read as people, not as fence posts: the reference
+      // frame for this pair is an over-the-shoulder shot at a few metres.
+      const spots: [number, number, number, number, number][] = [
+        [8, -2.2, Math.PI * 0.5 + 0.2, 0.9, 0],  // running across, near, a little toward the lens
+        [13, 3.2, Math.PI - 0.3, 0, 0],          // standing, turned toward the lens
+        [21, 6.5, -Math.PI * 0.5 + 0.4, 0.5, 1], // crouched, side-on
+        [32, -4.5, 0.25, 0.7, 0],                // running away
+      ];
+      const dir = new THREE.Vector3();
+      const chest = new THREE.Vector3();
+      spots.forEach(([d, s, yawRel, speed, crouch], i) => {
+        let rig = rigs[i];
+        if (!rig) {
+          rig = buildCharacter(4000 + i * 31);
+          rigs[i] = rig;
+        }
+        // Slide sideways until the chest is visible from the camera; if no
+        // probe clears, keep the composed spot rather than the last probe.
+        let x = camera.position.x + fwd.x * d + right.x * s;
+        let z = camera.position.z + fwd.z * d + right.z * s;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          const lateral = s + (attempt % 2 === 0 ? 1 : -1) * Math.ceil(attempt / 2) * 3.0;
+          const px = camera.position.x + fwd.x * d + right.x * lateral;
+          const pz = camera.position.z + fwd.z * d + right.z * lateral;
+          if (!hf.walkable(px, pz)) continue;
+          // The probe height rides hf.height like physics.raycastTerrain does,
+          // so the ray and the terrain it is tested against agree.
+          chest.set(px, hf.height(px, pz) + 1.3, pz);
+          dir.copy(chest).sub(camera.position);
+          const len = dir.length();
+          dir.divideScalar(len);
+          const hit = physics.raycast(camera.position, dir, len, -1);
+          if (!hit || hit.distance > len - 0.6) {
+            x = px;
+            z = pz;
+            break;
+          }
+        }
+        // On the RENDERED ground plane, not the analytic curve (CLAUDE.md).
+        rig.root.position.set(x, terrainSurfaceY(hf, x, z), z);
+        rig.root.rotation.y = camYaw + yawRel;
+        poseCharacter(rig, { walkPhase: i * 1.7, speed01: speed, aimPitch: 0, crouch, dead: 0 });
+        staged.add(rig.root);
+      });
+    };
+
+    const stage = (name: string): boolean => {
+      const pose = findPose(name);
+      if (!pose) return false;
+      epoch++;
+      const myEpoch = epoch;
+      window.__SHOT_READY__ = undefined;
+      applyPose(camera, hf, pose);
+      camera.updateMatrixWorld(true);
+      syncFake(name);
+      staged.clear();
+      // Retire any held capture FX (a 2.5 s muzzle flash is held, not aged)
+      // from the previous pose. The viewmodel's own wrapper bumps this too
+      // once it exists; bumping twice is harmless.
+      vmLink.poseEpoch++;
+      const weaponPose = name.startsWith('weapon-');
+      if (weaponPose && !vm) {
+        fx = new CombatFX(camera);
         scene.add(fx.group);
         engine.add(fx);
-        const muzzle = new THREE.Vector3();
-        let frames = 0;
-        engine.add({
-          update: () => {
-            frames++;
-            if (frames === 30) {
-              vm.muzzleWorld(muzzle);
-              fx.muzzleFlash(muzzle, 2.5);
-              const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-              fx.tracer(muzzle.clone().addScaledVector(dir, 2), muzzle.clone().addScaledVector(dir, 26));
-            }
-          },
-        });
+        // The rig wraps window.__APPLY_POSE__ (this function) at construction
+        // to track its own aim state and fov per pose; from here on the
+        // harness calls the wrapper.
+        vm = new Viewmodel(camera, factory, fakePlayer, null as unknown as Weapon);
+        engine.add(vm);
       }
-    }
-    if (params.shot === 'bots-mid') {
-      const { buildCharacter, poseCharacter } = await import('./gen/charactergen');
-      const spots: [number, number, number, number, number][] = [
-        [52, 138, 0.4, 0.9, 0],    // running
-        [64, 148, -0.6, 0, 0],     // standing aim
-        [74, 142, 1.2, 0.5, 1],    // crouched
-        [58, 156, 2.2, 0.7, 0],    // running away
-      ];
-      spots.forEach(([x, z, yaw, speed, crouch], i) => {
-        const rig = buildCharacter(4000 + i * 31);
-        rig.root.position.set(x, hf.height(x, z), z);
-        rig.root.rotation.y = yaw;
-        poseCharacter(rig, { walkPhase: i * 1.7, speed01: speed, aimPitch: 0, crouch, dead: 0 });
-        scene.add(rig.root);
-      });
-    }
+      if (vm) vm.rig.visible = weaponPose;
+      flashAt = name === 'weapon-hip' ? frameNo + 10 : -1;
+      const finish = () => {
+        if (myEpoch === epoch) signalReadyAfter(myEpoch === 1 ? 40 : 30, renderer);
+      };
+      if (name === 'bots-mid') {
+        // A staging failure must still flag readiness, or capture.mjs waits
+        // out a 60 s timeout that names no cause.
+        stageBots(myEpoch).then(finish, (err: unknown) => {
+          console.error('[shot] bots-mid staging failed', err);
+          finish();
+        });
+      } else {
+        finish();
+      }
+      return true;
+    };
+    window.__APPLY_POSE__ = stage;
+    engine.add({
+      update: () => {
+        frameNo++;
+        if (frameNo === flashAt && vm && fx) {
+          vm.muzzleWorld(muzzle);
+          fx.muzzleFlash(muzzle, 2.5);
+          const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+          fx.tracer(muzzle.clone().addScaledVector(dir, 2), muzzle.clone().addScaledVector(dir, 26));
+        }
+      },
+    });
+    window.__APPLY_POSE__(params.shot);
   } else if (params.mode === 'bench') {
     engine.add(new BenchFly(engine, hf));
   } else if (urlq.has('fly')) {

@@ -28,11 +28,23 @@ export const POSES: ShotPose[] = [
   // Buildings stream poses
   { name: 'village-yard', pos: [40, 1.7, 60], target: [-30, 3, 95], fov: 70 },
   { name: 'farm-compound', pos: [-50, 2.2, -100], target: [-75, 3, -122], fov: 70 },
-  { name: 'house-close', pos: [18, 1.7, 78], target: [-15, 2.5, 95], fov: 66 },
+  // The two-storey house at (12, 69) with its yard dressing (haystack, logs,
+  // crates, barrels at x 2..14, z 78..84) on the left third of the frame. The
+  // old eyepoint (18,78 -> -15,95) looked past every building in the village.
+  // BACKLIT from the east yard: the sun sits front-left, so the house's east
+  // face is in sky-filled shade toward the lens and the roof's shadow and the
+  // crate stack's shadow fall TOWARD the camera across the grass. Every
+  // earlier pose put the sun behind the camera, which hides every cast shadow
+  // behind its own caster and is why three panels read "no shadows".
+  { name: 'house-close', pos: [30, 1.7, 76], target: [14, 3.0, 71], fov: 62 },
   // Combat-visual stream poses (weapon-* poses spawn the viewmodel rig)
   { name: 'weapon-hip', pos: [0, 1.68, 95], target: [60, 4, 40], fov: 74 },
   { name: 'weapon-ads', pos: [0, 1.68, 95], target: [60, 4, 40], fov: 74 },
-  { name: 'bots-mid', pos: [30, 1.8, 120], target: [90, 2, 150], fov: 66 },
+  // Down the village street looking WEST into the sun, so the squad (staged
+  // by main.ts relative to this camera, 8-32 m out, line-of-sight checked)
+  // throws its body shadows toward the lens instead of behind itself. The
+  // old eyepoint (30,120) stood ten metres from the barn's blank wall.
+  { name: 'bots-mid', pos: [72, 1.8, 98], target: [-8, 2.5, 84], fov: 66 },
 ];
 
 declare global {
@@ -40,6 +52,12 @@ declare global {
     __SHOT_READY__?: boolean;
     __BENCH_RESULT__?: string;
     __INFO__?: () => { calls: number; triangles: number };
+    /** Re-pose without a reload (shot mode); returns false for an unknown pose. */
+    __APPLY_POSE__?: (name: string) => boolean;
+    /** The post pipeline, for in-page A/B of an effect without a reboot. */
+    __PIPE__?: unknown;
+    /** Ground contact-skirt coverage (world/bld-shadow.ts). */
+    __DECALS__?: { casters: number; drawn: number; vertices: number };
   }
 }
 

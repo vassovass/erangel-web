@@ -759,7 +759,11 @@ export function foliageCardMaterial(o: FoliageOpts): THREE.ShaderMaterial {
         // the top of the crown catches more than the underside. The floor came
         // up with the albedo floor: at 0.44 it compounded with the value jitter
         // into the second population of black crowns.
-        float ao = (0.60 + 0.40 * pow(vOut, 0.8)) * (0.86 + 0.20 * vUp);
+        // Interior floor 0.60 -> 0.70 (grounding pass): with the fill at a
+        // third of key an interior card at 0.52 of ambient still resolved
+        // under 10/255 next to a lit neighbour; a crown is a translucent
+        // volume, not a cave.
+        float ao = (0.70 + 0.30 * pow(vOut, 0.8)) * (0.88 + 0.18 * vUp);
         vec3 V = normalize(cameraPosition - vWPos);
         // Two-sided leaf transmission: a backlit canopy glows warm-green rather
         // than going black, which is the strongest single cue the reference has.

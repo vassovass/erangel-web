@@ -14,6 +14,7 @@ import {
   VignetteEffect,
 } from 'postprocessing';
 import { postLevel } from '../core/settings';
+import { GroundAOEffect } from './ao';
 
 // Post stack (pmndrs postprocessing: effects merge into few fullscreen passes,
 // which matters on a fillrate-bound iGPU). MSAA is off; SMAA replaces it.
@@ -39,6 +40,8 @@ export class PostPipeline {
   readonly hueSat: HueSaturationEffect;
   readonly contrast: BrightnessContrastEffect;
   readonly grain: NoiseEffect;
+  /** Screen-space contact occlusion; null on the lite/min stacks or ?noao. */
+  ao: GroundAOEffect | null = null;
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera) {
     this.composer = new EffectComposer(renderer, {
@@ -66,6 +69,19 @@ export class PostPipeline {
           : [this.toneMapping];
       this.composer.addPass(new EffectPass(camera, ...effects));
       return;
+    }
+
+    // CONTACT OCCLUSION first, on the linear HDR frame, before anything
+    // display-referred. `?off=ao` (the ablation set tools/profile.mjs drives)
+    // or `?noao=1` drops it for an A/B capture. Only the `full` stack carries
+    // it: it is three half-res passes plus a full-screen composite and the
+    // composer's per-frame depth blit, which the medium/low presets cannot
+    // afford on this GPU.
+    const q = new URLSearchParams(location.search);
+    const off = new Set((q.get('off') ?? '').split(',').filter(Boolean));
+    if (!q.has('noao') && !off.has('ao') && (camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+      this.ao = new GroundAOEffect(camera as THREE.PerspectiveCamera);
+      this.composer.addPass(new EffectPass(camera, this.ao));
     }
 
     const smaa = new SMAAEffect();

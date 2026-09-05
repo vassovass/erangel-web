@@ -1,0 +1,293 @@
+{
+ "summary": "Gauntlet 3 (2026-09-06, grounding pass): 3 fresh critics judge 8 unlabeled pairs of c3 frames against real PUBG stills. Brief: management/gauntlet/prompt-gauntlet3.md; pairs: review/blind/gauntlet3; frames: review/shots/grounding/c3.",
+ "agentCount": 3,
+ "panel": [
+  {
+   "lens": "art-director",
+   "picks": [
+    {
+     "pair": "terrain-vista",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "Across 500m of A's vista not one tree drops a shadow onto the fields, so the woodland reads as green paint on a hillside and the far ground stays as saturated as the foreground with no aerial perspective, while B has per-stalk self-shadowing in the wheat, wet specular running down the UAZ bonnet, and a real depth haze on the ridge."
+    },
+    {
+     "pair": "village-street",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A's barracks carry peeling plaster decals and ivy that occludes into the window reveals under one coherent sunset key, whereas B's farmhouses are single flat albedo panels whose shaded gable is a uniform mid-grey with no sky fill and whose walls throw no readable shadow onto the road."
+    },
+    {
+     "pair": "fields-low",
+     "better": "B",
+     "realGame": "B",
+     "margin": "clear",
+     "why": "A's tree trunks are bone-white cylinders that enter the sward with zero darkening at the base and the wheat is one tuft stamp repeated on a visible grid, while B's roof tiles, stone-strata rock with genuine crevice occlusion and rim-lit palm fronds all sit in one light."
+    },
+    {
+     "pair": "forest-edge",
+     "better": "A",
+     "realGame": "A",
+     "margin": "clear",
+     "why": "A has translucency through the bamboo culms, light passing through the flower petals and a wet highlight along the SUV's shoulder line; B is an unshadowed grass plane backed by a row of identical flat tree cards on a ridge with no terrain shading."
+    },
+    {
+     "pair": "weapon-hip",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's viewmodel is untextured flat grey and brown with no machining, wear or scratch normal on the receiver, and the scene behind it contains no cast shadow at all; B's rifle shows rail-by-rail machining, muzzle flash spilling onto the barrel, and boardwalk planks with specular breakup."
+    },
+    {
+     "pair": "weapon-ads",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "B's aim-down-sights hardware is a blocky untextured trapezoid with faceted low-poly corners eating a third of the frame, while A places the AK's furniture against the shooter's forearm with correct wood grain, magazine wear and dappled tree shadow on the gravel."
+    },
+    {
+     "pair": "bots-mid",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's bots do at least drop a contact shadow on the dirt road, but their bodies are flat-shaded with no cloth folds and the two-storey houses beside them cast nothing; B has a wear map on scorched leather, lava bouncing warm light onto the rock lip next to it, and volumetric smoke."
+    },
+    {
+     "pair": "house-close",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "In B the two-storey house under a high sun throws no shadow onto the grass whatsoever and the haystack is clipped into the ground with a hard edge and no occlusion, while A's pickup carries dirt streaking and reflection and the ammo crate on the sand drops a properly soft-edged shadow."
+    }
+   ],
+   "aaaCall": "no",
+   "strongest": "The sky is the one genuinely competitive element: the layered cirrus and cumulus in fields-low, house-close and weapon-hip have believable structure, edge softness and a defensible blue gradient, and would not immediately give the frame away on their own.",
+   "weakest": "Nothing in the build has a cast shadow from architecture and almost nothing has occlusion at contact, so every scene is lit by one uniform key with a flat ambient fill and every object reads as a painted card standing next to another painted card rather than a solid in a world.",
+   "overallVerdict": "Not one of these eight frames would survive a marketing lineup; the losing side was identifiable within a second on every pair, which is a worse result than a mixed loss. The build's failure is not resolution or geometry count, it is light transport: with no shadow cast by buildings, no ambient occlusion at bases, no bounce, and no sky-coloured fill on shaded faces, the renderer produces albedo, not lighting, and albedo alone has never read as AAA. Materials compound it, since every surface answers the light identically at the same roughness, so plaster, straw, dirt road and painted timber are separated only by hue. Composition is also passive: five of the eight challenger frames are static wide shots with the horizon on the centre line, no foreground occluder and no focal event, which is the opposite of how a shipped title frames a still. The nearest thing to a competitive frame is fields-low, and it loses on the ground plane, not the sky.",
+   "groundingCheck": "Grounding has partially arrived but is not consistent: in bots-mid the near bot drops a legible dark contact shadow on the dirt road and genuinely stands on it, and in house-close the barrels and the wooden crate each pick up a faint darkening at the base that reads as resting. It still fails badly in the same house-close frame, where the haystack is clipped into the grass with a hard unoccluded edge and the two-storey house under a high sun casts no shadow on the ground at all, and in weapon-ads and village-street the buildings meet the ground on a bare seam with no occlusion band. Sky fill on shaded faces is absent everywhere, most visibly on the barn's shaded gable in village-street and the house's near wall in weapon-hip, both of which are flat mid-grey instead of picking up blue; terrain-vista and forest-edge have no cast shadow anywhere in frame, so their trees float on the terrain rather than stand in it."
+  },
+  {
+   "lens": "pubg-veteran",
+   "picks": [
+    {
+     "pair": "terrain-vista",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's tree canopies are flat dark blobs stamped onto a banded green-and-brown splat with not one cast shadow on the whole hillside and a cardboard shed at lower left, while B has wheat that occludes the UAZ's wheels, dust-worn vehicle paint and a water tower silhouette that reads as Erangel at a glance."
+    },
+    {
+     "pair": "village-street",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A rakes a low sun across the barracks so every ledge, flagpole and weed clump throws a long shadow and the plaster carries peeling and vine detail, whereas B's haystack is a smooth cream dome with no shading gradient and no shadow on the grass beside it, and the house walls are single flat planes with window trim painted on."
+    },
+    {
+     "pair": "fields-low",
+     "better": "B",
+     "realGame": "B",
+     "margin": "clear",
+     "why": "B layers tile roofs, arcades, palm shadows and rock strata with correct occlusion under every eave, while A's wheat is one repeating clump card with a hard horizontal seam where the field stops and a treeline of near-identical canopies floating with no root-line darkening."
+    },
+    {
+     "pair": "forest-edge",
+     "better": "A",
+     "realGame": "A",
+     "margin": "clear",
+     "why": "A's oleander bed receives real contact shading against the SUV's rocker panel and the bamboo has depth layers behind the muzzle flash, while B's tree row is a repeated canopy silhouette with zero ground shadow and the mound behind it is a smooth splat blob with an orange dirt cap that has no rock or erosion detail."
+    },
+    {
+     "pair": "weapon-hip",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's weapon is an untextured grey and brown solid with no hands, no arms and no receiver detail, held at a fixed tilt in the lower right, while B's rifle shows rail slots, a red-dot with a turret dial, ejecting brass and a visible support hand on the handguard."
+    },
+    {
+     "pair": "weapon-ads",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "B's aimed view is an opaque grey slab filling the lower third with a blocky front post and no rear aperture, no hands and no sight picture, while A's AKM has wood grain on the furniture, a curved magazine with correct rib spacing, a lit muzzle flash and gloved fingers wrapped on the grip."
+    },
+    {
+     "pair": "bots-mid",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's three figures are identical low-poly mannequins in the same grey and teal outfit with featureless faces and stiff poses standing in the open road, while B's character has stitched jacket panels, a strapped pack, a scoped rifle and reads against smoke, lava glow and rock."
+    },
+    {
+     "pair": "house-close",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "B's haystack is a low-poly dome with a stretched straw texture that throws no shadow onto the grass it sits on, and the house is one flat plaster plane with recessed windows painted rather than modelled, while A has a mud-spattered truck bed with real panel gaps and a hard cast shadow under the ammo crate on the dirt."
+    }
+   ],
+   "aaaCall": "no",
+   "strongest": "The Erangel identity kit and the dry-field ground layer: red-tile roofs on white plaster two-storeys, domed haystacks, split-rail fences, leaning power poles with sagging wires and a rutted dirt road through pale wheat give the correct silhouette read, and the bots in bots-mid stay legible against the road, which is the readability a fair fight needs.",
+   "weakest": "First-person weapon presentation is the single worst element: in both weapon frames there are no hands and no arms at all, the gun is an untextured grey slab with no receiver, bolt or rail geometry, and the ADS view is an opaque block that occludes the target instead of resolving into a sight picture.",
+   "overallVerdict": "I picked the real game correctly in all eight pairs and never hesitated on any of them. The challenger has the vocabulary of Erangel right and the wide landscape frames (fields-low, forest-edge) are the closest it comes to passing, with a believable wheat mass, warm haze and a decent cloud layer. What kills every frame is light: there is essentially one flat key with no cast shadows from buildings or haystacks, no indirect bounce, and shaded faces that read as albedo multiplied down rather than filled by sky, so the whole world looks lit by a lamp rather than sitting under an afternoon sun. Geometry density is the second gap, with houses as flat planes carrying painted-on trim and haystacks as smooth domes. The first-person weapon is the outright disqualifier: no hands, no arms, no barrel or receiver detail, and an ADS view that is a grey block.",
+   "groundingCheck": "Small props now do sit down: the crate and the two barrels in house-close B and the crate and barrel beside the house in weapon-ads B carry a faint darkening under their footprint, and the standing bot in bots-mid A throws a real elongated shadow across the road, so those three read as resting rather than hovering. Everything above prop scale still fails: the haystacks in house-close B, weapon-hip A and village-street B meet the grass on a bright hard seam and cast nothing, the houses in house-close B and bots-mid A throw no shadow onto the ground despite an obvious key direction, and the trees in terrain-vista A and forest-edge B have no root-line occlusion at all. Sky fill on shaded faces is still absent, with the side wall in house-close B and the barn wall in bots-mid A reading as flat darkened plaster instead of picking up any blue from above."
+  },
+  {
+   "lens": "tech-artist",
+   "picks": [
+    {
+     "pair": "terrain-vista",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's canopy is flat billboard cards that show hard cut edges against the sky and the hillside breaks into stair-stepped shadow terraces with no penumbra variation, while B has per-branch tree silhouettes, grass that parts and self-shadows around the UAZ tyres, and headlights that actually pool light onto the stalks."
+    },
+    {
+     "pair": "village-street",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A has vines with real thickness casting occlusion into the wall panels, dirt-streak gradients running down from every window sill, and a warm sky gradient filling the shade sides; B's white walls terminate on the grass with a hard unoccluded line, the roof is a flat repeating tile stripe with no per-tile height, and every surface is lit at the same value."
+    },
+    {
+     "pair": "fields-low",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's field is one two-tone grass billboard repeated on a visible grid with no shadow under a single tuft and a hard horizontal seam where the near clumps hand off to the far ones; B has stone with genuine cavity AO in the block joints, tile roofs with per-tile relief, and palm fronds that self-shadow onto the courtyard."
+    },
+    {
+     "pair": "forest-edge",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A holds specular highlights on the wet car panels, translucency in the pink petals lit from behind, and a dusk sky that fills the shaded ground plausibly; B's tree line is a row of dark cutout cards with white trunk sticks and the foreground grass loses all texel detail within two metres of camera."
+    },
+    {
+     "pair": "weapon-hip",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's shotgun is an untextured plastic extrusion with no normal detail or edge wear, the muzzle flash throws no light on the barrel or the ground beneath it, and the ground is smeared by a full-screen radial blur; B has a rail-detailed receiver, a red-dot with a real lens element, and an explosion that correctly illuminates the boardwalk planks and the lamp post."
+    },
+    {
+     "pair": "weapon-ads",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A shows AK wood grain, machined magazine ribs and a muzzle flash lighting the shooter's hand and forearm; B's front sight is a single untextured grey slab with one flat facet, no normal map and no specular response, and the ADS view has no depth-of-field separation or barrel-edge occlusion."
+    },
+    {
+     "pair": "bots-mid",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's bots are flat-shaded mannequins with no gear silhouette whose boots meet the road with zero contact shadow, so all four read as stickers pasted on the dirt; B's soldier has cloth folds catching a rim, a grounded cast shadow, and lava light spilling onto the coat with correct falloff."
+    },
+    {
+     "pair": "house-close",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A has a grime and occlusion gradient at every wall-to-ground junction, tyre stacks with a real dark pool under them and shell brass with anisotropic specular; B's crate and both barrels sit on lit grass with no contact darkening whatsoever and the barn base meets the sward on a clean unoccluded line."
+    }
+   ],
+   "aaaCall": "no",
+   "strongest": "The atmospheric layer: cirrus banding, sky gradient and aerial-haze falloff into the distance in fields-low A and forest-edge B are genuinely competent, and the mid-distance grass mass in forest-edge B holds a believable density gradient.",
+   "weakest": "Contact occlusion is absent everywhere — crates, barrels, bots and building footings all terminate on a uniformly lit ground plane with no darkening, so the entire scene reads as flat cards laid on a plane rather than objects resting in a world.",
+   "overallVerdict": "All eight calls were decisive and unanimous in direction; not one challenger frame was mistakable for the shipped title. The two failures compound: nothing has a bottom (no contact AO, no cast shadow at feet or footings) and nothing has a top surface response (no specular differentiation, no normal-mapped micro-detail on weapons, props or walls), so every object reads as albedo-only geometry under a single flat key. The weapon frames are the sharpest evidence — an untextured grey slab as a front sight in weapon-ads B and a muzzle flash that emits no light in weapon-hip A are both single-fix problems that currently cost the frame instantly. What is working is the far half of the image: sky, cloud, haze and mid-distance vegetation mass are close enough that a cropped horizon band would not immediately give the game away. The gap is entirely in the first thirty metres.",
+   "groundingCheck": "No — almost nothing sits on the world yet. In house-close B the crate and both barrels meet grass on a hard, completely undarkened edge with no occlusion pool, and the barn footing meets the sward on a clean line; in bots-mid A all four bots' boots end on the road with no contact shadow, reading as decals, and in village-street B the two-storey house and the haystack share the same unoccluded footprint. The one genuine improvement is shade behaviour on vertical surfaces: the lean-to roof in village-street B casts a legible band onto the wall behind it and shaded returns take a blue sky fill rather than going black, so shade reads as shade rather than as a hole — but sky fill on a plane with no contact occlusion actually worsens the hovering, because every prop is now lit identically on top and side with nothing anchoring its base."
+  }
+ ],
+ "result": {
+  "wins": 0,
+  "fooled": 0,
+  "total": 24,
+  "aaaYes": 0,
+  "panelSize": 3,
+  "perPair": {
+   "terrain-vista": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "village-street": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "fields-low": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "clear",
+     "clear",
+     "decisive"
+    ]
+   },
+   "forest-edge": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "clear",
+     "clear",
+     "decisive"
+    ]
+   },
+   "weapon-hip": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "weapon-ads": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "bots-mid": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "house-close": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   }
+  }
+ }
+}

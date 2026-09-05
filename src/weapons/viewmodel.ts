@@ -38,11 +38,15 @@ import { vmLink } from './vm-link';
 //   * Depth. World foliage grows through the shooter's own weapon: grass right
 //     at the camera is physically nearer than the handguard, so it composited
 //     over the gun. The rig therefore draws LAST in the frame (transparent
-//     queue, renderOrder 5000+) and clears the depth buffer first, so nothing
-//     in the world can ever intersect it, and it still self-occludes correctly.
-//     The muzzle flash draws before that clear, which is why the front sight
-//     and brake now cut real silhouettes into the flash instead of the flash
-//     painting over the gun.
+//     queue, renderOrder 5000+) inside a squeezed depth window,
+//     gl.depthRange(0, VM_DEPTH_RANGE_MAX): its own depth lands in the first
+//     2% of the buffer, so it wins the depth test against anything further
+//     than ~8 cm from the lens and still self-occludes correctly, while the
+//     world's depth stays intact behind it for the depth-reading post effects
+//     (post/ao.ts). It used to clear the depth buffer instead, which blinded
+//     those effects whenever a weapon was on screen. The muzzle flash draws
+//     before the rig, which is why the front sight and brake cut real
+//     silhouettes into the flash instead of the flash painting over the gun.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -81,6 +85,12 @@ const VM_FAR = 24;
 const VM_ADS_Z = -0.226;
 /** World-camera fov multiplier while aiming; mirrors controller.ts. */
 const WORLD_ADS_FOV_SCALE = 0.62;
+/**
+ * Upper bound of the window-depth band the rig draws into (see beginPass).
+ * Shared with post/ao.ts, which treats anything at or below this depth as
+ * the weapon and passes it through untouched.
+ */
+export const VM_DEPTH_RANGE_MAX = 0.02;
 const RENDER_ORDER = 5000;
 
 const ZERO = new THREE.Vector3(0, 0, 0);
@@ -109,6 +119,7 @@ export class Viewmodel implements System {
   private adsOverride: boolean | null = null;
 
   private vmCam = new THREE.PerspectiveCamera(VM_FOV_HIP, 1, VM_NEAR, VM_FAR);
+  private gl: WebGL2RenderingContext | WebGLRenderingContext | null = null;
   private savedProj = new THREE.Matrix4();
   private savedProjInv = new THREE.Matrix4();
   private swapped = false;
@@ -312,9 +323,17 @@ export class Viewmodel implements System {
     this.camera.projectionMatrix.copy(this.vmCam.projectionMatrix);
     this.camera.projectionMatrixInverse.copy(this.vmCam.projectionMatrixInverse);
     this.swapped = true;
-    // renderer.clear() re-enables the depth mask itself, so this survives being
-    // called straight after a depthWrite:false sprite (the muzzle flash).
-    renderer.clearDepth();
+    // DEPTH-RANGE SQUEEZE, not a depth clear. The rig used to clearDepth() the
+    // whole framebuffer before drawing, which left the frame's depth texture
+    // holding "far" for every world pixel, and the contact-occlusion post
+    // effect (post/ao.ts) reads that texture, so a cleared buffer disabled
+    // occlusion for the entire frame the moment a weapon was on screen.
+    // Mapping the rig's own [0,1] depth into the window band [0, 0.02] wins
+    // the depth test against anything further than ~8 cm from the lens (the
+    // world near plane is 0.08 m) while the world's depth stays intact behind
+    // it. Rig-vs-rig depth resolves inside the band at 24-bit precision.
+    this.gl = renderer.getContext();
+    this.gl.depthRange(0.0, VM_DEPTH_RANGE_MAX);
   }
 
   private endPass(): void {
@@ -322,6 +341,7 @@ export class Viewmodel implements System {
     this.camera.projectionMatrix.copy(this.savedProj);
     this.camera.projectionMatrixInverse.copy(this.savedProjInv);
     this.swapped = false;
+    this.gl?.depthRange(0.0, 1.0);
   }
 
   update(dt: number): void {

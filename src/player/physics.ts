@@ -79,6 +79,11 @@ export class PhysicsWorld {
     return this.boxes.find((b) => b.tag === tag);
   }
 
+  /** Every collider carrying a tag (read-only; the vegetation mask's input). */
+  boxesWithTag(tag: string): readonly BoxCollider[] {
+    return this.boxes.filter((b) => b.tag === tag);
+  }
+
   ground(x: number, z: number): GroundSample {
     return { height: this.hf.height(x, z), slope: this.hf.slope(x, z) };
   }

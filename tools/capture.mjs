@@ -229,7 +229,11 @@ async function main() {
         console.log(`  -> ${resolve(out)}${info ? ` (calls: ${info.calls}, tris: ${info.triangles})` : ''}`);
       }
     } else if (bench) {
-      const url = `${base}/?bench=1${tod ? `&tod=${tod}` : ''}`;
+      // --q <preset> benches a named preset; without it the bench runs the
+      // default play preset (medium), which carries NO post-AO. The `full`
+      // stack (high/ultra) is only measured when asked for by name.
+      const q = opt('q');
+      const url = `${base}/?bench=1${tod ? `&tod=${tod}` : ''}${q ? `&q=${q}` : ''}`;
       console.log(`bench: ${url}`);
       await page.goto(url, { waitUntil: 'load', timeout: 60000 });
       await waitForGlobal(page, '__BENCH_RESULT__', 120000);
@@ -253,6 +257,10 @@ async function main() {
           await page.goto(url, { waitUntil: 'load', timeout: 60000 });
           await waitForGlobal(page, '__SHOT_READY__', 240000);
           booted = true;
+          // Ground-contact skirt coverage (world/bld-shadow.ts): a budget that
+          // runs out leaves later casters skirtless, silently.
+          const decals = await page.evaluate(() => window.__DECALS__ ?? null);
+          if (decals) console.log(`  decals: ${decals.drawn}/${decals.casters} casters, ${decals.vertices} verts`);
         } else {
           console.log(`shot (re-pose): ${pose}`);
           const ok = await page.evaluate((p) => window.__APPLY_POSE__ && window.__APPLY_POSE__(p), pose);

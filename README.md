@@ -49,9 +49,17 @@ screenshot setting, not a play setting.
 ```bash
 node tools/playtest.mjs      # BR loop: movement, firing, reload, zone, win
 node tools/combat-test.mjs   # real bullets damage real bots; loot; solidity
+node tools/ai-test.mjs       # bots fight each other; skill tiers decide fights
+node tools/gameplay-gate.mjs # all three behavioural tests against a fresh build
 node tools/profile.mjs       # ablation profiler — ms/frame per system
 node tools/gate.mjs          # typecheck + build + bench + budgets
 ```
+
+Review captures: `node tools/capture.mjs --poses <a,b,c> --out <dir>` renders named poses on
+the real GPU; `node tools/gauntlet-pairs.mjs <shotsDir> <blindDir>` lays them beside the
+reference stills as neutral A/B pairs for a blind panel. `?off=ao` on any URL drops the
+screen-space contact occlusion for an A/B look, and `node tools/capture.mjs --bench --q high`
+benches the preset that carries it.
 
 ## How it was built
 
@@ -86,9 +94,29 @@ took damage at all** - a duplicate event-handler assignment was overwriting the 
 so bullets hit, played a sound, and removed no health. `tools/combat-test.mjs` now covers that
 path end to end.
 
-Still open: no visual stream has satisfied its critic panel; the frame rate on the target
-Intel HD 620 is well below the 30 fps goal even at the `medium` preset, so the presets and
-dynamic resolution are mitigation rather than a solution; bots do not fight each other.
+Since then: bots fight each other through the same code path as the player, with four
+deterministic skill tiers (see `src/ai/`); movement has momentum; recoil is a learnable
+pattern.
+
+Grounding pass (2026-09-06). The 2026-08-11 gauntlet lost four of its eight pairs to a
+capture-harness fault (the viewmodel and the bot squad were only staged for the boot pose)
+and named one visual root cause: nothing sat on the world. This pass fixed the harness
+(every pose restages its subject), added depth-only screen-space contact occlusion
+(`src/post/ao.ts`, `ultra`/`high` only, with a foliage mask so the sward keeps its own
+self-shadowing), widened the ground contact skirts, raised the sky fill on shaded faces
+(a shaded plaster wall now measures 0.62 of its lit face, where the PUBG reference measures
+about 0.60), and stopped grass being planted through building walls. It also found that
+building shadows had been landing on the terrain all along; at the default sun heading they
+fall away from every camera and foreshorten to a sliver, which is why three panels read them
+as absent.
+
+Gauntlet 3 (`management/gauntlet/gauntlet3-verdicts-raw.json`): still 0/24 blind wins and
+0/24 mistaken for the real game, 3/3 "not AAA". Two of three critics now see props and bots
+resting on the ground and one sees shade reading as shade; all three still name cast
+shadows from architecture, tree root-line occlusion, material response and the first-person
+weapon model as the gap. The frame rate on the target Intel HD 620 remains well below the
+30 fps goal at the `medium` preset; the presets and dynamic resolution are mitigation rather
+than a solution.
 
 ## Disclaimer
 

@@ -31,6 +31,9 @@ const RUNS = [
   ['no near blades', 'near'],
   ['no cover cards', 'cards'],
   ['no carpet', 'carpet'],
+  // Only the `full` post stack (--q high|ultra) carries contact AO; on the
+  // default medium preset this row measures the same as baseline.
+  ['no contact AO', 'ao'],
 ];
 
 const browser = await puppeteer.launch({

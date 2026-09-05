@@ -202,7 +202,7 @@ export interface ShadowCaster {
 }
 
 /** Signed distance to a convex rect/ellipse footprint: positive inside. */
-function footprintDist(c: ShadowCaster, x: number, z: number): number {
+export function footprintDist(c: ShadowCaster, x: number, z: number): number {
   const dx = Math.abs(x - c.x);
   const dz = Math.abs(z - c.z);
   if (c.round) {
@@ -229,18 +229,40 @@ const LIFT = 0.14;
  * One merged mesh carrying every ground contact skirt in the settlement layer.
  * Returns null when there is nothing to draw.
  */
-export function buildContactDecals(casters: ShadowCaster[], hf: Heightfield): THREE.Mesh | null {
-  const geos: THREE.BufferGeometry[] = [];
-  let budget = 190000;   // hard vertex ceiling, so a dense farm cannot run away
+/** World-space cell edge for the per-chunk merge, metres. */
+const DECAL_CHUNK = 160;
+
+export function buildContactDecals(casters: ShadowCaster[], hf: Heightfield): THREE.Object3D | null {
+  // Skirts are merged per spatial chunk so the settlement behind the camera
+  // is frustum-culled instead of submitted every frame; one draw per chunk.
+  const chunks = new Map<string, THREE.BufferGeometry[]>();
+  // Hard vertex ceiling, so a dense farm cannot run away. 190k was exhausted
+  // by the buildings and the first fence runs: every later caster (most fence
+  // posts, the poles, the farm clutter) silently got no skirt at all, which a
+  // blind re-check read as "thin geometry meets the ground on a bright seam".
+  // Charged in the vertices that actually ship (the merge keeps the index),
+  // and the whole caster list fits with room to spare.
+  let budget = 560000;
+  let drawn = 0;
+  let vertices = 0;
 
   for (const c of casters) {
     if (budget <= 0) break;
     const size = Math.max(c.hx, c.hz);
     // Tight AO crease at the wall line, then a wider dirt apron. A haystack gets
     // a 40 cm crease; a barn gets a metre and a 2.4 m apron of worn ground.
-    const crease = Math.min(1.15, 0.30 + size * 0.16);
-    const apron = crease * (size > 1.6 ? 2.6 : 1.7);
-    const k = Math.min(0.62, (c.k ?? 0.55) * 0.72);
+    // Grounding pass: widened and darkened. At 0.30 + 0.16*size a crate's
+    // crease was 37 cm and peaked at 0.40 opacity, which at 6 m is a two-pixel
+    // line under the pallet; three blind critics read it as "no darkening
+    // whatsoever". A contact pool has to be wider than the object's own bottom
+    // rail to read as occlusion rather than as a seam.
+    const crease = Math.min(1.35, 0.42 + size * 0.22);
+    const apron = crease * (size > 1.6 ? 2.6 : 2.0);
+    // Skirts multiply where they overlap (dst * (1 - a) per skirt), so a
+    // clutter cluster compounds: two crates 1.8 m apart at 0.34 each took
+    // their shared ground to 57%. Small props are capped so a pair stays
+    // near 40% and a farmyard of them cannot pool into a black blob.
+    const k = Math.min(size < 0.6 ? 0.5 : 0.78, (c.k ?? 0.55) * 0.9);
 
     const minX = c.x - c.hx - apron;
     const maxX = c.x + c.hx + apron;
@@ -249,10 +271,13 @@ export function buildContactDecals(casters: ShadowCaster[], hf: Heightfield): TH
     const spanX = maxX - minX;
     const spanZ = maxZ - minZ;
     const step = Math.min(0.58, Math.max(0.22, Math.max(spanX, spanZ) / 30));
-    const nx = Math.min(32, Math.max(2, Math.ceil(spanX / step)));
-    const nz = Math.min(32, Math.max(2, Math.ceil(spanZ / step)));
+    // The clamp must not push the effective step past ~0.6 m, or a skirt
+    // chord spans a terrain lattice crease and LIFT no longer clears the
+    // rendered triangle (see terrainSurfaceY): 48 holds a barn's widened
+    // 25 m apron at 0.52 m.
+    const nx = Math.min(48, Math.max(2, Math.ceil(spanX / step)));
+    const nz = Math.min(48, Math.max(2, Math.ceil(spanZ / step)));
     const vcount = (nx + 1) * (nz + 1);
-    budget -= vcount;
 
     const pos = new Float32Array(vcount * 3);
     const alpha = new Float32Array(vcount);
@@ -304,16 +329,44 @@ export function buildContactDecals(casters: ShadowCaster[], hf: Heightfield): TH
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     g.setAttribute('aAlpha', new THREE.BufferAttribute(alpha, 1));
     g.setIndex(idx);
-    geos.push(g);
+    const key = `${Math.floor(c.x / DECAL_CHUNK)},${Math.floor(c.z / DECAL_CHUNK)}`;
+    let list = chunks.get(key);
+    if (!list) {
+      list = [];
+      chunks.set(key, list);
+    }
+    list.push(g);
+    // Counted and charged only once the skirt actually has geometry, so the
+    // probe below reports skirts drawn, not casters visited.
+    drawn++;
+    vertices += vcount;
+    budget -= vcount;
   }
 
-  if (geos.length === 0) return null;
-  const merged = mergeGeometries(geos.map((g) => g.toNonIndexed()), false);
-  for (const g of geos) g.dispose();
-  if (!merged) return null;
-  merged.computeBoundingSphere();
+  if (chunks.size === 0) return null;
+  const mat = makeDecalMaterial();
+  const group = new THREE.Group();
+  group.name = 'contact-decals';
+  for (const geos of chunks.values()) {
+    // Every skirt is indexed, so the merge keeps the index: no toNonIndexed
+    // expansion (which was ~5x the vertex count for the same triangles).
+    const merged = mergeGeometries(geos, false);
+    for (const g of geos) g.dispose();
+    if (!merged) continue;
+    merged.computeBoundingSphere();
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.renderOrder = 4;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    group.add(mesh);
+  }
+  // Capture-harness probe: proves the budget covered the list.
+  window.__DECALS__ = { casters: casters.length, drawn, vertices };
+  return group;
+}
 
-  const mat = new THREE.ShaderMaterial({
+function makeDecalMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
     uniforms: { uFade: { value: new THREE.Vector2(150, 430) } },
     vertexShader: /* glsl */ `
       attribute float aAlpha;
@@ -341,11 +394,4 @@ export function buildContactDecals(casters: ShadowCaster[], hf: Heightfield): TH
     polygonOffsetFactor: -4,
     polygonOffsetUnits: -4,
   });
-
-  const mesh = new THREE.Mesh(merged, mat);
-  mesh.renderOrder = 4;
-  mesh.castShadow = false;
-  mesh.receiveShadow = false;
-  mesh.frustumCulled = false;
-  return mesh;
 }

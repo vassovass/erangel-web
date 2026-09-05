@@ -48,8 +48,12 @@ export class AdaptiveResolution implements System {
     this.basePixelRatio = Math.min(window.devicePixelRatio, 1.5);
     const q = new URLSearchParams(location.search);
     if (q.has('scale') || q.get('adaptive') === '0') {
-      // An explicit scale (review captures, A/B tests) pins the resolution.
+      // An explicit scale (review captures, A/B tests) pins the resolution:
+      // leave quality.renderScale exactly as parseBootParams set it. Applying
+      // the start rung here used to drop a pinned ?scale=1 frame to 0.68x with
+      // no way back, so every "native" A/B was measured at two thirds size.
       this.enabled = false;
+      return;
     }
     this.apply();
   }

@@ -17,7 +17,8 @@ import {
   bladeMaterial, carpetMaterial, coverCardMaterial, foliageCardMaterial, foliageDepthMaterial,
   type VegLightParams,
 } from './veg-shaders';
-import { sunDirectionFor, sunElevationFor } from './sky';
+import { skyFillLift, sunDirectionFor, sunElevationFor } from './sky';
+import { footprintDist, type ShadowCaster } from './bld-shadow';
 import { parseBootParams, quality } from '../core/settings';
 import type { PhysicsWorld } from '../player/physics';
 import type { System } from '../core/engine';
@@ -113,6 +114,72 @@ const NEAR_SHARE: Record<CoverKind, number> = {
 };
 
 interface BuildingDisc { x: number; z: number; r: number }
+
+/** A ground footprint: the settlement's contact-skirt caster list, reused. */
+export type Footprint = ShadowCaster;
+
+/** Upper bound on the margin outside a footprint kept clear of stems, metres. */
+const FOOTPRINT_MARGIN = 0.32;
+/** Cell size of the footprint index, metres. */
+const FOOTPRINT_CELL = 8;
+
+/**
+ * Clearance scales with the caster: 0.32 m around a barn, ~0.12 m around a
+ * 0.1 m fence post. A flat 0.32 m bared a disc of grass several times the
+ * width of every post and pole, and the contact skirt then darkened bare
+ * ground where blades should have crowded the base.
+ */
+function footprintMargin(f: Footprint): number {
+  return Math.min(FOOTPRINT_MARGIN, 0.08 + Math.max(f.hx, f.hz) * 0.35);
+}
+
+/**
+ * Inside the footprint's exterior distance (rounded corners, the same
+ * geometry the skirt in bld-shadow.ts is built from) plus its margin.
+ */
+function inFootprint(fps: readonly Footprint[], x: number, z: number): boolean {
+  for (let i = 0; i < fps.length; i++) {
+    const f = fps[i];
+    if (footprintDist(f, x, z) > -footprintMargin(f)) return true;
+  }
+  return false;
+}
+
+/**
+ * Uniform grid over the footprints so a placement candidate tests only the
+ * handful of casters that can reach its cell. Built once; a footprint is
+ * registered in every cell its margin-expanded extent overlaps.
+ */
+class FootprintIndex {
+  private readonly cells = new Map<string, Footprint[]>();
+
+  constructor(fps: readonly Footprint[]) {
+    for (const f of fps) {
+      const reach = Math.max(f.hx, f.hz) + FOOTPRINT_MARGIN;
+      const x0 = Math.floor((f.x - reach) / FOOTPRINT_CELL);
+      const x1 = Math.floor((f.x + reach) / FOOTPRINT_CELL);
+      const z0 = Math.floor((f.z - reach) / FOOTPRINT_CELL);
+      const z1 = Math.floor((f.z + reach) / FOOTPRINT_CELL);
+      for (let cz = z0; cz <= z1; cz++) {
+        for (let cx = x0; cx <= x1; cx++) {
+          const key = `${cx},${cz}`;
+          let list = this.cells.get(key);
+          if (!list) {
+            list = [];
+            this.cells.set(key, list);
+          }
+          list.push(f);
+        }
+      }
+    }
+  }
+
+  blocked(x: number, z: number): boolean {
+    if (this.cells.size === 0) return false;
+    const list = this.cells.get(`${Math.floor(x / FOOTPRINT_CELL)},${Math.floor(z / FOOTPRINT_CELL)}`);
+    return list ? inFootprint(list, x, z) : false;
+  }
+}
 
 /**
  * The terrain mesh samples hf.height on a FIXED lattice — MAP_SIZE / CHUNKS /
@@ -420,16 +487,21 @@ export class Vegetation implements System {
   private qTilt = new THREE.Quaternion();
   private light: VegLightParams;
 
+  /** Building/prop footprints (world/buildings.ts); nothing is planted inside. */
+  private readonly footprints: FootprintIndex;
+
   constructor(
     private hf: Heightfield,
     private camera: THREE.PerspectiveCamera,
     physics: PhysicsWorld,
-    seed: number
+    seed: number,
+    footprints: readonly Footprint[] = []
   ) {
-    const rawBoxes =
-      (physics as unknown as { boxes?: { min: THREE.Vector3; max: THREE.Vector3; tag: string }[] }).boxes ?? [];
-    const buildings: BuildingDisc[] = rawBoxes
-      .filter((b) => b.tag === 'building')
+    this.footprints = new FootprintIndex(footprints);
+    // The mask's soft proximity thinning (a 20 m falloff the hard footprints
+    // do not provide) is built from the tagged colliders.
+    const buildings: BuildingDisc[] = physics
+      .boxesWithTag('building')
       .map((b) => ({
         x: (b.min.x + b.max.x) * 0.5,
         z: (b.min.z + b.max.z) * 0.5,
@@ -702,6 +774,9 @@ export class Vegetation implements System {
         * (1 - 0.55 * smoothstep(NEAR_FULL, nearPlace(), dNear));
       const dens = g * (0.46 + 0.54 * vig) * (0.42 + 0.72 * cn);
       if (hash2(k * 7 + 3, Math.floor(x * 4.1) * 733 + Math.floor(z * 4.1) * 269, 77) > dens * grade) return false;
+      // After the density roll (which discards most candidates) and against
+      // the cell index, so the test costs a few casters per survivor.
+      if (this.footprints.blocked(x, z)) return false;
 
       const kind = pickKind(x, z, k, dry, vig, forest);
       const tier = this.near[kind]!;
@@ -796,6 +871,7 @@ export class Vegetation implements System {
         const dens = g * (0.50 + 0.50 * vig) * (0.34 + 0.86 * cn);
         if (hash2(k * 7 + 3, Math.floor(x * 4.1) * 733 + Math.floor(z * 4.1) * 269, 77 + salt) > dens) return false;
         if (tier.n >= tier.cap) return false;
+        if (this.footprints.blocked(x, z)) return false;
 
         const y = this.mask.heightAt(x, z);
         const r0 = hash2(k * 11 + 1, Math.floor(x * 3.7) * 401 + Math.floor(z * 3.7) * 97, 79 + salt);
@@ -921,6 +997,9 @@ export class Vegetation implements System {
         const x = bx + (hash2(gx, gz, seed + 37) - 0.5) * TREE_SPACING * 0.9;
         const z = bz + (hash2(gx, gz, seed + 41) - 0.5) * TREE_SPACING * 0.9;
         if (this.mask.sample(this.mask.built, x, z) > 0.08) continue;
+        // Barrels, plain crates and fence runs carry no collider, so the
+        // built mask cannot see them; the footprint list can.
+        if (this.footprints.blocked(x, z)) continue;
         const y = this.hf.height(x, z);
         if (y < 2.6) continue;
 
@@ -973,6 +1052,7 @@ export class Vegetation implements System {
         const g = this.mask.sample(this.mask.grass, bx, bz);
         if (g < 0.2) continue;
         if (this.mask.sample(this.mask.built, bx, bz) > 0.12) continue;
+        if (this.footprints.blocked(bx, bz)) continue;
         const f = this.mask.sample(this.mask.forest, bx, bz);
         // The shrub layer is load-bearing: it is the entire mid-height stratum
         // between grass and canopy, and every frame in cycle 3 jumped from
@@ -1358,8 +1438,18 @@ function buildLight(): VegLightParams {
     // key, and the sky stop carries blue at 1.6x its red because SKYLIGHT is
     // what fills the shadow side of a real field: the reference runs blue at
     // two thirds of red where the build ran it at one third.
-    skyCol: new THREE.Color(0.262, 0.310, 0.428),
-    gndCol: new THREE.Color(0.168, 0.140, 0.100),
+    // Grounding pass (2026-09-06): 14-22% of key still left 17% of the
+    // fields-low treeline band under 30/255 and crown interiors at 8-10/255.
+    // The terrain lane budgets its sky fill at ~0.43 of direct luminance and
+    // the reference measures a cast shadow at ~0.60 of lit in display bytes;
+    // x1.45 sky / x1.35 ground lands the vegetation fill near a third of key,
+    // the same band. The fill ADDS to the sun term in vegLight, so a lit
+    // sky-facing blade also rises (~8%); the shade side rises ~22%, which is
+    // where the separation comes from. Scaled by the skylight's time-of-day
+    // lift so the lane moves with the terrain when ?tod= changes (identity at
+    // the 16:30 review time these numbers were measured at).
+    skyCol: new THREE.Color(0.380, 0.450, 0.621).multiplyScalar(skyFillLift(tod)),
+    gndCol: new THREE.Color(0.227, 0.189, 0.135).multiplyScalar(skyFillLift(tod)),
     // Warm ochre back-scatter, not the acid green of cycle 2 — the field this
     // has to sell is dry straw with the sun behind it.
     transCol: new THREE.Color(0.80, 0.66, 0.34),

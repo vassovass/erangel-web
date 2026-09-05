@@ -194,6 +194,19 @@ export const SEA_HORIZON_LINEAR: [number, number, number] = [0.395, 0.470, 0.630
  * is what the reference frame measures (shadowed wheat p50 57.8 against a lit
  * p50 of 95.9, i.e. 0.60 in display bytes ~ 0.30 in linear).
  */
+/**
+ * How much the skylight has dropped relative to the default 16:30 review time
+ * of day: 1.0 at the default, falling toward 0.5 near sunrise/sunset. The
+ * building and vegetation lanes carry their sky fill as authored constants
+ * (tuned by measurement at 16:30); scaling them by this keeps the three lanes
+ * moving together when ?tod= changes, instead of a village that keeps its
+ * afternoon fill on a dawn field.
+ */
+export function skyFillLift(timeOfDay: number): number {
+  const lift = (tod: number) => 0.34 + 0.66 * THREE.MathUtils.clamp(sunElevationFor(tod) / 45, 0, 1);
+  return lift(timeOfDay) / lift(16.5);
+}
+
 export function skyAmbientFor(timeOfDay: number): {
   sky: [number, number, number];
   ground: [number, number, number];
