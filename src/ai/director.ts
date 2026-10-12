@@ -109,7 +109,13 @@ export class BotDirector {
     this.ctx.coverQueriesLeft = this.tick % 4 === 0 ? 1 : 0;
     this.governor.update(dt);
 
-    for (const bot of this.bots) {
+    // The ray budget is first-come. A fixed iteration order starved the
+    // higher-id bot of every pair sharing a perception phase, every tick; a
+    // rotating start spreads the denials (and the one cover query) evenly and
+    // stays deterministic.
+    const n = this.bots.length;
+    for (let k = 0; k < n; k++) {
+      const bot = this.bots[(k + this.tick) % n];
       if (!bot.simEnabled) continue;
       const dx = bot.pos.x - focus.x;
       const dz = bot.pos.z - focus.z;
@@ -123,7 +129,23 @@ export class BotDirector {
       // staggered by bot id so the cheap frames stay cheap.
       const stride = lod === 0 ? 1 : lod === 1 ? 2 : 4;
       if (stride > 1 && (this.tick + bot.id) % stride !== 0) continue;
+      bot.simTick = this.tick;
+      bot.simStride = stride;
       bot.fixedUpdate(dt * stride, this.ctx, lod);
+    }
+  }
+
+  /**
+   * Presentation, once per render frame: root transforms for every bot, the
+   * skeleton solve only for bots that moved and are inside the frustum.
+   * `alpha` is the engine's fraction of a fixed step since the last one; each
+   * bot is interpolated across ITS OWN update interval (1, 2 or 4 steps by
+   * LOD), so a 15 Hz bot glides instead of jumping 0.4 m at a time.
+   */
+  present(focus: THREE.Vector3, frustum: THREE.Frustum | null, alpha = 1): void {
+    for (const bot of this.bots) {
+      const k = Math.min(1, Math.max(0, (this.tick - bot.simTick + alpha) / bot.simStride));
+      bot.present(this.ctx.hf, focus, frustum, k);
     }
   }
 

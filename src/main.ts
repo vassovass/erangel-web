@@ -102,14 +102,30 @@ async function boot(): Promise<void> {
   // this GPU is the only lever that does not delete content. Review captures
   // and benches pin it via ?scale= / ?adaptive=0 so their frames stay
   // comparable between cycles.
-  if (params.mode === 'game') engine.add(new AdaptiveResolution(renderer, post, 45));
+  if (params.mode === 'game') engine.add(new AdaptiveResolution(renderer, post, 30));
 
-  // Sun shadow volume follows the camera.
+  // Shadow map cadence (quality.shadowEvery > 1, the play presets). The map
+  // stops rendering on its own and world/bld-shadow.ts (fitSunShadowPre, on
+  // scene.onBeforeRender, which runs before three's shadow pass) decides per
+  // frame: every Nth frame, plus any frame the live map's box no longer covers
+  // the view. Deterministic in the frame sequence, so captures stay
+  // reproducible. Measured GPU: see the perf-render lines in PROGRESS.md.
+  if (quality.shadowEvery > 1) renderer.shadowMap.autoUpdate = false;
+
+  // Sun light follows the camera (bld-shadow.ts re-places it for the shadow
+  // fit on the frames the map renders).
   engine.onBeforeRender(() => {
     const p = camera.position;
     atmo.sun.target.position.set(p.x, 0, p.z);
     atmo.sun.position.copy(atmo.sunDir).multiplyScalar(500).add(atmo.sun.target.position);
+    // Ground chunk LOD (play presets only; a no-op on ultra).
+    terrain.updateLod(camera.position);
   });
+  // Sky cache band refresh (play presets only; a no-op on ultra). It renders
+  // into its own target, so it runs at the head of the frame's render call
+  // (post.preRender), inside whatever the bench and the profiler time.
+  if (post) post.preRender.push(() => atmo.updateSkyCache(renderer));
+  else engine.onBeforeRender(() => atmo.updateSkyCache(renderer));
 
   await progress(95, 'systems');
   const urlq = new URLSearchParams(location.search);
@@ -144,10 +160,10 @@ async function boot(): Promise<void> {
     let charGen: typeof import('./gen/charactergen') | null = null;
     const rigs: import('./gen/charactergen').CharacterRig[] = [];
     // The rig and the combat FX are built on the FIRST weapon pose, not at
-    // boot: CombatFX carries two point lights, and a scene with point lights
-    // compiles every material into a different shader permutation, so a
-    // terrain capture must never have them in the scene at all. The rig also
-    // pays its vertex-AO bake at construction.
+    // boot. CombatFX no longer carries scene lights (fx.ts, review wpn-5; the
+    // flash lights the weapon through a shader term), but a terrain capture
+    // still has no use for either. The rig also pays its vertex-AO bake at
+    // construction.
     let vm: Viewmodel | null = null;
     let fx: CombatFX | null = null;
 
@@ -303,6 +319,9 @@ async function boot(): Promise<void> {
     document.addEventListener(
       'pointerlockchange',
       () => {
+        // Only during play: at 'won'/'dead' the gate (z 40) would stack over
+        // the HUD's end overlay (z 10). The end branch removes it anyway.
+        if (match.state !== 'playing') return;
         deploy.style.opacity = document.pointerLockElement ? '0' : '1';
       }
     );
@@ -338,6 +357,7 @@ async function boot(): Promise<void> {
     match.onStateChange = (s) => {
       if (s === 'won' || s === 'dead') {
         hud.showEnd(s, match.kills, match.aliveCount);
+        deploy.remove();
         document.exitPointerLock();
         // R redeploys once the match is over.
         window.addEventListener('keydown', (e) => {
@@ -347,7 +367,8 @@ async function boot(): Promise<void> {
     };
     health.onDamage = (amount) => {
       shotStats.damageTaken += amount;
-      hud.showDamage();
+      // Amount drives the arc width; direction flows through Hud's pendingDir.
+      hud.showDamage(amount);
     };
     // Fall damage: the controller measures the landing, Health owns the number.
     // Without this line the whole landing model is computed and then discarded.
@@ -559,6 +580,25 @@ async function boot(): Promise<void> {
         return false;
       },
     };
+  }
+
+  // Pre-compile every program the built world needs (pre-rcore-7). Without it
+  // each material compiles synchronously on first sight, an FXC compile on
+  // ANGLE/D3D11 of 100 ms to over 1 s for terrain/sky/vegetation, and those
+  // stalls landed in the first seconds of play. r185's compile() walks
+  // scene.traverseVisible with no frustum test, so off-screen chunks are
+  // covered; shadow-depth variants compile on the first rendered frame.
+  // Not in shot mode: pose staging signals __SHOT_READY__ on its own rAF count,
+  // which fired while this await still held the loader over the canvas, so the
+  // first poses of a capture photographed the loading screen. Review captures
+  // do not care about first-sight compile stalls.
+  if (params.mode !== 'shot') {
+    await progress(97, 'compiling shaders');
+    try {
+      await renderer.compileAsync(scene, camera);
+    } catch (err) {
+      console.warn('[boot] shader precompile failed; compiling on first use', err);
+    }
   }
 
   engine.start();

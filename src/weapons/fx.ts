@@ -26,6 +26,8 @@ import { sweep, circleProfile, tintGeo } from './vm-geometry';
 //     than a frame or two.
 
 const TRACER_COUNT = 24;
+/** Tracer segments starting further than this from the eye are not drawn. */
+const TRACER_MAX_DIST = 200;
 const IMPACT_COUNT = 16;
 const DECAL_COUNT = 48;
 const PARTICLES_PER_IMPACT = 10;
@@ -34,14 +36,17 @@ const SPARK_COUNT = 5;
 
 /** Flash phase held for capture stills (muzzleFlash life > this = hero hold). */
 const HOLD_THRESHOLD = 0.5;
-const HOLD_PHASE = 0.22;
+const HOLD_PHASE = 0.05;
 
 const UNIT_X = new THREE.Vector3(1, 0, 0);
+const _boreQ = new THREE.Quaternion();
+const _bbQ = new THREE.Quaternion();
+const _bbY = new THREE.Vector3();
 
 export class CombatFX implements System {
   readonly group = new THREE.Group();
 
-  private tracers: { mesh: THREE.Mesh; life: number; total: number }[] = [];
+  private tracers: { mesh: THREE.Mesh; life: number; total: number; fresh: boolean }[] = [];
   private tracerIdx = 0;
 
   private flashCore: THREE.Sprite;
@@ -50,23 +55,26 @@ export class CombatFX implements System {
   private flashSmoke: THREE.Sprite;
   private casing: THREE.Mesh;
   private sparks: THREE.Points;
-  private muzzleLight: THREE.PointLight;
-  private bodyLight: THREE.PointLight;
   private muzzleLife = 0;
+  /** Spawned this tick: draw phase 0 at least once before aging (wpn-m1). */
+  private muzzleFresh = false;
   private muzzleTotal = 1;
   private muzzlePos = new THREE.Vector3();
   /** Screen-aligned flash origin — see vmLink.flashScale. */
   private flashPos = new THREE.Vector3();
+  /** Screen-aligned SHOT-TIME origin for the world-anchored layers (smoke,
+   *  case): they are physically world-space and stay where the round left. */
+  private shotPos = new THREE.Vector3();
   private muzzleDir = new THREE.Vector3(0, 0, -1);
   private muzzleSpin = 0;
   private holdFor = 0;
   private poseEpoch = 0;
   private _mi = new THREE.Matrix4();
 
-  private impacts: { points: THREE.Points; vels: Float32Array; life: number }[] = [];
+  private impacts: { points: THREE.Points; vels: Float32Array; life: number; fresh: boolean }[] = [];
   private impactIdx = 0;
 
-  private billows: { sprite: THREE.Sprite; life: number; total: number; spin: number }[] = [];
+  private billows: { sprite: THREE.Sprite; life: number; total: number; spin: number; fresh: boolean }[] = [];
   private billowIdx = 0;
 
   private decals: { mesh: THREE.Mesh; life: number }[] = [];
@@ -98,16 +106,19 @@ export class CombatFX implements System {
     for (let i = 0; i < TRACER_COUNT; i++) {
       const mesh = new THREE.Mesh(tracerGeo, tracerMat);
       mesh.visible = false;
-      mesh.frustumCulled = false;
+      // Culled (review wpn-4): the unit-length cross-quad's bounding sphere
+      // is scaled by scale.z = segment length, so the test is valid as-is, and
+      // every bot's off-screen tracer was costing a draw.
+      mesh.frustumCulled = true;
       this.group.add(mesh);
-      this.tracers.push({ mesh, life: 0, total: 1 });
+      this.tracers.push({ mesh, life: 0, total: 1, fresh: false });
     }
 
     // --- muzzle flash stack ---
-    // depthTest is ON for everything but the core: the weapon draws after these
-    // (it owns the last depth range in the frame, see viewmodel.ts), so the
-    // brake and front-sight ears cut hard silhouettes into the flash envelope
-    // instead of the flash washing across the handguard.
+    // depthTest is ON for every layer, the core included: the weapon now draws
+    // FIRST, in the opaque queue, inside its own [0, 0.02] depth band (see
+    // viewmodel.ts), so the brake and front-sight ears cut hard silhouettes
+    // into the flash envelope by depth, not by draw order.
     this.flashSmoke = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: makeSmokeTexture(),
@@ -177,17 +188,29 @@ export class CombatFX implements System {
         // 2.2x, not 6x. Past ~1.12 a value blooms; past ~3 every channel clips
         // and the layer stops being a hot CORE and becomes a white disc big
         // enough to swallow the cone, the petals and the front sight with it.
-        color: new THREE.Color().setRGB(1.0, 0.93, 0.74).multiplyScalar(2.2),
+        // Review 1: 2.2x rendered a soft orange smudge (core luma 206). PUBG's
+        // core clips to near-white; 6x (linear) lets ACES clip the centre and
+        // the ultra bloom (threshold 4) pick it up. The texture's white part is
+        // still tiny, so the plume stays orange around it.
+        color: new THREE.Color().setRGB(1.0, 0.93, 0.74).multiplyScalar(6.0),
         transparent: true,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
-        depthTest: false,
+        depthTest: true,
+        // ALWAYS passes (review wpnfix-2): the hot core glows OVER the brake
+        // crown the way lens glare does, instead of being cut by the barrel,
+        // gas tube and front sight from the hip eye-point.
+        depthFunc: THREE.AlwaysDepth,
         toneMapped: false,
       })
     );
     this.flashCore.renderOrder = 999;
     this.flashCore.visible = false;
+    this.flashCore.frustumCulled = false;
     this.group.add(this.flashCore);
+    this.bindVmPass(this.flashCore, 'core');
+    this.bindVmPass(this.flashPetals, 'petals');
+    this.bindVmPass(this.flashFlare, 'flare');
 
     // Ejected case. One small mesh, but a rifle that never throws brass reads
     // as a prop; the reference frames all have one in the air. Cycle 2's was an
@@ -232,27 +255,14 @@ export class CombatFX implements System {
     this.sparks.frustumCulled = false;
     this.sparks.renderOrder = 998;
     this.group.add(this.sparks);
+    this.bindVmPass(this.sparks, 'sparks');
 
-    // TWO LIGHTS, NOT ONE, and both AHEAD of the gun.
-    //
-    // Cycle 2 seated a single decay-2 light 0.14 m back down the bore at
-    // intensity 2.9. Under inverse square the handguard sits 0.12-0.2 m from
-    // that source, so its irradiance ran 100-200 against a scene sun in single
-    // digits — 20-50x — and the measured firing frame clipped barrel, handguard,
-    // both hands and the receiver to cream while the identical weapon unfired
-    // clipped 0.00%. Worse, the stock 40 cm further away was as blown as the
-    // crown, which is physically impossible and is what destroyed weapon
-    // readability on every single shot.
-    //
-    // The crown light stays tight and weak: it exists to make the muzzle device
-    // itself glow. The BODY light is seated 0.45 m AHEAD of the crown at decay
-    // 1, so the near-far ratio across the 40 cm weapon is ~1.3:1 instead of
-    // ~25:1 and the flash lights the gun from downrange, the way it actually
-    // does.
-    this.muzzleLight = new THREE.PointLight(0xffb070, 0, 0.6, 2);
-    this.group.add(this.muzzleLight);
-    this.bodyLight = new THREE.PointLight(0xffc08c, 0, 2.6, 1);
-    this.group.add(this.bodyLight);
+    // NO SCENE LIGHTS (review wpn-5). Two always-present PointLights at
+    // intensity 0 still made every MeshStandardMaterial in the world compile
+    // with NUM_POINT_LIGHTS=2 and evaluate both per fragment every frame,
+    // firing or not. The flash now lights the WEAPON through a shader term in
+    // the viewmodel patch (materials.ts uVmFlash, fed from vmLink.flashKey);
+    // the world gets its read of the shot from the flash layers themselves.
 
     // Impact particle bursts.
     for (let i = 0; i < IMPACT_COUNT; i++) {
@@ -267,9 +277,12 @@ export class CombatFX implements System {
       });
       const points = new THREE.Points(geo, mat);
       points.visible = false;
-      points.frustumCulled = false;
+      // Culled against a sphere re-seated on every impact (see impact()); the
+      // lazily computed one sat stale at the origin (review wpn-4).
+      geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 2.5);
+      points.frustumCulled = true;
       this.group.add(points);
-      this.impacts.push({ points, vels: new Float32Array(PARTICLES_PER_IMPACT * 3), life: 0 });
+      this.impacts.push({ points, vels: new Float32Array(PARTICLES_PER_IMPACT * 3), life: 0, fresh: false });
     }
 
     // Impact dust billows — the part that sells a hit at distance.
@@ -285,7 +298,7 @@ export class CombatFX implements System {
       );
       sprite.visible = false;
       this.group.add(sprite);
-      this.billows.push({ sprite, life: 0, total: 1, spin: 0 });
+      this.billows.push({ sprite, life: 0, total: 1, spin: 0, fresh: false });
     }
 
     // Decals: small dark quads.
@@ -309,14 +322,21 @@ export class CombatFX implements System {
 
   /** Tracer along a segment (called from ballistics onTrace, throttled). */
   tracer(from: THREE.Vector3, to: THREE.Vector3): void {
+    // A 7 cm tracer 200 m out is sub-pixel; do not let it evict a near one
+    // from the 24-slot pool (review wpn-4).
+    if (from.distanceToSquared(this.camera.position) > TRACER_MAX_DIST * TRACER_MAX_DIST) return;
     const t = this.tracers[this.tracerIdx];
     this.tracerIdx = (this.tracerIdx + 1) % TRACER_COUNT;
     // Never start a tracer inside the viewmodel's own volume: a segment that
     // begins at the muzzle is only 0.3 m from the eye and slices a hairline
-    // across the receiver on its way out.
+    // across the receiver on its way out. ONLY for a segment that actually
+    // starts at the eye (review wpn-m3): applied to every 11.9 m segment it
+    // cut a 2 m gap into every tracer in the match.
     this._t.subVectors(to, from);
     const total = this._t.length();
-    if (total > 5) from = this._t.normalize().multiplyScalar(2).add(from);
+    if (total > 5 && from.distanceToSquared(this.camera.position) < 1.0) {
+      from = this._t.normalize().multiplyScalar(2).add(from);
+    }
     const len = from.distanceTo(to);
     t.mesh.position.copy(from).add(to).multiplyScalar(0.5);
     t.mesh.scale.set(1, 1, len);
@@ -324,6 +344,7 @@ export class CombatFX implements System {
     t.mesh.visible = true;
     t.total = Math.max(0.07, this.holdFor);
     t.life = t.total;
+    t.fresh = true;
   }
 
   muzzleFlash(worldPos: THREE.Vector3, life = 0.045, worldDir?: THREE.Vector3): void {
@@ -337,34 +358,87 @@ export class CombatFX implements System {
     this.muzzleSpin = (worldPos.x * 7919 + worldPos.z * 104729) % 6.28;
     this.muzzleLife = life;
     this.muzzleTotal = life;
+    this.muzzleFresh = true;
     this.holdFor = life > HOLD_THRESHOLD ? life : 0;
+    this.alignTo(this.muzzlePos, this.shotPos);
     this.updateFlash(life > HOLD_THRESHOLD ? HOLD_PHASE : 0);
+  }
+
+  /**
+   * Draws a gun-attached flash layer INSIDE the viewmodel pass (review 1): the
+   * viewmodel's projection and its [0, vmDepthMax] depth band, exactly what
+   * Viewmodel.beginPass/endPass do for the rig. The flash then depth-tests
+   * against the brake physically (petals in front of it win, gas behind the
+   * front sight loses) and the cone follows the bore. Each layer gets its own
+   * program key: three re-uploads projectionMatrix only on a program change,
+   * so a neighbour sharing the program would draw through the wrong matrix.
+   * About 8 GL state calls while the flash is up; nothing when it is hidden.
+   */
+  private bindVmPass(obj: THREE.Object3D & { material: THREE.Material | THREE.Material[] }, key: string): void {
+    const mat = obj.material as THREE.Material;
+    mat.customProgramCacheKey = () => `vmflash-${key}`;
+    const saved = new THREE.Matrix4();
+    const savedInv = new THREE.Matrix4();
+    let swapped: THREE.Camera | null = null;
+    obj.onBeforeRender = (renderer, _scene, cam) => {
+      if (swapped || !vmLink.vmProj || !vmLink.vmProjInv) return;
+      saved.copy(cam.projectionMatrix);
+      savedInv.copy(cam.projectionMatrixInverse);
+      cam.projectionMatrix.copy(vmLink.vmProj);
+      cam.projectionMatrixInverse.copy(vmLink.vmProjInv);
+      renderer.getContext().depthRange(0.0, vmLink.vmDepthMax);
+      swapped = cam;
+    };
+    obj.onAfterRender = (renderer) => {
+      if (!swapped) return;
+      swapped.projectionMatrix.copy(saved);
+      swapped.projectionMatrixInverse.copy(savedInv);
+      renderer.getContext().depthRange(0.0, 1.0);
+      swapped = null;
+    };
   }
 
   /** Re-projects the muzzle so a flash drawn in the WORLD projection lands on
    *  the muzzle of a weapon drawn in the VIEWMODEL projection. */
   private alignFlash(): void {
-    this.flashPos.copy(this.muzzlePos);
+    if (vmLink.vmProj) {
+      // Drawn in the viewmodel pass: the real muzzle, unscaled.
+      this.flashPos.copy(vmLink.muzzleSeq > 0 ? vmLink.muzzle : this.muzzlePos);
+      return;
+    }
+    // The flash RIDES THE GUN (review wpn-8): onShot fires inside fixedUpdate,
+    // before this frame's camera and viewmodel update, so the muzzle captured
+    // at spawn was last frame's. Viewmodel.update publishes the current muzzle
+    // into vmLink before fx.update runs, and the gun-attached layers follow it.
+    this.alignTo(vmLink.muzzleSeq > 0 ? vmLink.muzzle : this.muzzlePos, this.flashPos);
+  }
+
+  private alignTo(src: THREE.Vector3, out: THREE.Vector3): void {
+    out.copy(src);
     const k = vmLink.flashScale;
     if (Math.abs(k - 1) < 0.002) return;
     this.camera.updateMatrixWorld();
     this._mi.copy(this.camera.matrixWorld).invert();
-    this.flashPos.applyMatrix4(this._mi);
-    this.flashPos.x *= k;
-    this.flashPos.y *= k;
-    this.flashPos.applyMatrix4(this.camera.matrixWorld);
+    out.applyMatrix4(this._mi);
+    out.x *= k;
+    out.y *= k;
+    out.applyMatrix4(this.camera.matrixWorld);
   }
 
   /** Lays the flash layers out for a normalised phase 0..1. */
   private updateFlash(phase: number): void {
     const p = Math.min(1, Math.max(0, phase));
+    if (vmLink.active) this.muzzleDir.copy(vmLink.dir);
     const dir = this.muzzleDir;
     this.alignFlash();
     const pos = this.flashPos;
     // Everything the flash measures in world metres has to scale with the
     // projection it is being matched into, or it reads too small next to the
-    // gun (and, in ADS, half the size it should be).
-    const k = vmLink.flashScale;
+    // gun (and, in ADS, half the size it should be). In the viewmodel pass
+    // (bindVmPass) the gun-attached layers are already in the gun's projection,
+    // so they take k = 1; the smoke stays a world effect and keeps kw.
+    const kw = vmLink.flashScale;
+    const k = vmLink.vmProj ? 1 : kw;
 
     // Cylindrical billboard basis around the barrel axis. Built from a STABLE
     // reference (the camera's up), not from the camera-to-muzzle vector: in the
@@ -388,19 +462,37 @@ export class CombatFX implements System {
     const coreK = Math.pow(1 - p, 1.7);
     this.flashCore.visible = coreK > 0.02;
     this.flashCore.position.copy(pos).addScaledVector(dir, 0.022);
-    this.flashCore.scale.setScalar((0.043 + 0.03 * (1 - coreK) + coreK * 0.035) * k);
+    // x1.6 (review wpnfix-2): the held hip flash measured ~70 px against ~200 px in the reference.
+    this.flashCore.scale.setScalar((0.043 + 0.03 * (1 - coreK) + coreK * 0.035) * k * 1.6);
     this.flashCore.material.opacity = coreK;
     this.flashCore.material.rotation = this.muzzleSpin;
 
     // (b) petals: the gas plume square to the bore, spun per shot
-    const petalK = Math.pow(1 - p, 1.25) * Math.min(1, 0.45 + p * 2.6);
+    // Ramp-in 0.45+p*2.6 -> 0.9+p*2.0 (review wpnfix-2): at 600 rpm a flash
+    // lives 1-2 frames, so the displayed frame (HOLD_PHASE 0.05) was drawing
+    // the petals at 0.46 opacity; a ramp-in is wasted there.
+    const petalK = Math.pow(1 - p, 1.25) * Math.min(1, 0.9 + p * 2.0);
     this.flashPetals.visible = petalK > 0.02;
     this.flashPetals.position.copy(pos).addScaledVector(dir, 0.042);
     this._m.makeBasis(this._x, this._z, this._t.copy(dir).negate());
-    this.flashPetals.quaternion.setFromRotationMatrix(this._m);
+    _boreQ.setFromRotationMatrix(this._m);
+    // Tilted HALF-WAY toward the lens (review wpnfix-2): square to the bore,
+    // the disc's right half was depth-occluded by the barrel, gas tube and
+    // front sight from the hip eye-point. Roll stays keyed to the stable
+    // bore basis (_x), so the ADS flicker fix above is kept.
+    this._t.subVectors(this.camera.position, this.flashPetals.position).normalize();
+    this._y.copy(this._x).addScaledVector(this._t, -this._x.dot(this._t));
+    if (this._y.lengthSq() < 1e-6) this._y.copy(this._x);
+    this._y.normalize();
+    this._m.makeBasis(this._y, _bbY.crossVectors(this._t, this._y), this._t);
+    _bbQ.setFromRotationMatrix(this._m);
+    this.flashPetals.quaternion.slerpQuaternions(_boreQ, _bbQ, 0.5);
     this.flashPetals.rotateZ(this.muzzleSpin);
-    this.flashPetals.scale.setScalar((0.13 + p * 0.22) * k);
-    (this.flashPetals.material as THREE.MeshBasicMaterial).opacity = petalK * 0.55;
+    // Base 0.13 -> 0.2 and opacity 0.55 -> 0.85 with the move into the
+    // viewmodel pass (review 1): the plume now reaches ~2.5x the brake
+    // diameter and overlaps the muzzle device instead of hiding behind it.
+    this.flashPetals.scale.setScalar((0.2 + p * 0.22) * k);
+    (this.flashPetals.material as THREE.MeshBasicMaterial).opacity = petalK * 0.85;
 
     // (c) flare cone: narrow at the crown, opening downrange. Longer than
     // cycle 2 so the forward teardrop, not the core, is what the eye reads.
@@ -427,10 +519,10 @@ export class CombatFX implements System {
     const smokeK = Math.min(1, 0.35 + p * 1.6) * Math.pow(1 - p * 0.85, 1.2);
     this.flashSmoke.visible = smokeK > 0.01;
     this.flashSmoke.position
-      .copy(pos)
+      .copy(this.shotPos)
       .addScaledVector(dir, 0.06 + p * 0.14)
       .addScaledVector(this._z, p * 0.045);
-    this.flashSmoke.scale.setScalar((0.15 + p * 0.46) * k);
+    this.flashSmoke.scale.setScalar((0.15 + p * 0.46) * kw);
     this.flashSmoke.material.opacity = smokeK * 0.72;
     this.flashSmoke.material.rotation = this.muzzleSpin * 0.7;
     this.flashSmoke.material.color.setRGB(0.62 - p * 0.14, 0.57 - p * 0.14, 0.5 - p * 0.13);
@@ -461,7 +553,7 @@ export class CombatFX implements System {
     const ct = p * 0.4;
     this.casing.visible = p < 0.98;
     this.casing.position
-      .copy(pos)
+      .copy(this.shotPos)
       .addScaledVector(dir, -0.4)
       .addScaledVector(this._x, 0.03 + 0.95 * ct)
       .addScaledVector(this._z, 0.012 + 0.72 * ct - 4.9 * ct * ct);
@@ -471,12 +563,8 @@ export class CombatFX implements System {
     const stretch = 1 + Math.max(0, 1 - p * 9) * 0.8;
     this.casing.scale.set(1, 1, stretch);
 
-    // Lights. Both are AHEAD of the weapon; see the constructor for why. The
-    // crown light is a glow on the muzzle device, the body light is the key.
-    this.muzzleLight.position.copy(this.muzzlePos).addScaledVector(dir, 0.03);
-    this.muzzleLight.intensity = 0.07 * Math.pow(1 - p, 1.1);
-    this.bodyLight.position.copy(this.muzzlePos).addScaledVector(dir, 0.45);
-    this.bodyLight.intensity = 0.95 * Math.pow(1 - p, 1.1);
+    // The flash's light on the weapon is a shader term now (materials.ts
+    // uVmFlash), read at RENDER time by Viewmodel.beginPass from this value.
     // Duck the viewmodel's own fixed key rig while the flash is up, or the two
     // keys add and the weapon goes to a flat white band regardless of material.
     vmLink.flashKey = Math.pow(1 - p, 1.1);
@@ -489,8 +577,6 @@ export class CombatFX implements System {
     this.flashSmoke.visible = false;
     this.sparks.visible = false;
     this.casing.visible = false;
-    this.muzzleLight.intensity = 0;
-    this.bodyLight.intensity = 0;
     vmLink.flashKey = 0;
   }
 
@@ -503,7 +589,7 @@ export class CombatFX implements System {
       const h1 = fract(Math.sin((i + 1) * 127.1 + hit.point.x * 311.7) * 43758.5);
       const h2 = fract(Math.sin((i + 1) * 269.5 + hit.point.z * 183.3) * 24634.6);
       const h3 = fract(Math.sin((i + 1) * 419.2 + hit.point.y * 371.9) * 31415.9);
-      const dir = new THREE.Vector3(h1 - 0.5, h2 * 0.9 + 0.2, h3 - 0.5).normalize();
+      const dir = this._y.set(h1 - 0.5, h2 * 0.9 + 0.2, h3 - 0.5).normalize();
       dir.addScaledVector(hit.normal, 1.4).normalize();
       const speed = 1.5 + h1 * 2.5;
       imp.vels[i * 3] = dir.x * speed;
@@ -516,7 +602,9 @@ export class CombatFX implements System {
     mat.color.setHex(terrain ? 0xa8977a : 0x9a9a94);
     mat.opacity = 1;
     imp.points.visible = true;
+    imp.points.geometry.boundingSphere?.center.copy(hit.point);
     imp.life = 0.5;
+    imp.fresh = true;
 
     // Dust billow: short-lived, surface-tinted, offset out along the normal.
     const b = this.billows[this.billowIdx];
@@ -527,6 +615,7 @@ export class CombatFX implements System {
     b.sprite.material.rotation = b.spin;
     b.total = 0.45;
     b.life = b.total;
+    b.fresh = true;
     b.sprite.visible = true;
 
     // Decal on stable surfaces only.
@@ -562,10 +651,23 @@ export class CombatFX implements System {
     for (const t of this.tracers) {
       if (!t.mesh.visible) continue;
       if (t.total > HOLD_THRESHOLD) continue;
+      // Spawned in this tick's fixedUpdate: it has not been drawn yet, so it
+      // does not age yet either (review wpn-m1).
+      if (t.fresh) {
+        t.fresh = false;
+        continue;
+      }
       t.life -= dt;
       if (t.life <= 0) t.mesh.visible = false;
     }
-    if (this.muzzleLife > 0 && !held) {
+    if (this.muzzleLife > 0 && this.muzzleFresh) {
+      // First frame after the shot: draw phase 0 (the hottest frame) on the
+      // CURRENT muzzle instead of aging a flash nobody has seen yet. At 30 fps
+      // a 45 ms flash used to survive at most one rendered frame, already
+      // aged past its core (review wpn-m1).
+      this.muzzleFresh = false;
+      this.updateFlash(held ? HOLD_PHASE : 0);
+    } else if (this.muzzleLife > 0 && !held) {
       this.muzzleLife -= dt;
       if (this.muzzleLife <= 0) {
         this.muzzleLife = 0;
@@ -579,6 +681,10 @@ export class CombatFX implements System {
     }
     for (const imp of this.impacts) {
       if (!imp.points.visible) continue;
+      if (imp.fresh) {
+        imp.fresh = false;
+        continue;
+      }
       imp.life -= dt;
       if (imp.life <= 0) {
         imp.points.visible = false;
@@ -599,6 +705,12 @@ export class CombatFX implements System {
     }
     for (const b of this.billows) {
       if (!b.sprite.visible) continue;
+      if (b.fresh) {
+        b.fresh = false;
+        b.sprite.scale.setScalar(0.16);
+        b.sprite.material.opacity = 0;
+        continue;
+      }
       b.life -= dt;
       if (b.life <= 0) {
         b.sprite.visible = false;
@@ -685,6 +797,18 @@ function makeCaseGeometry(): THREE.BufferGeometry {
   if (!merged) throw new Error('fx: case merge failed');
   body.dispose();
   primer.dispose();
+  // The sweep's vertex-colour layout is (tint x wear, AO, plain tint) for the
+  // patched rig materials. This is a stock MeshStandardMaterial that multiplies
+  // all three channels, so the primer went (0.5, 1, 0.5): GREEN. Collapse it
+  // back to grey from r (tint x wear; the case has no baked AO).
+  const col = merged.getAttribute('color') as THREE.BufferAttribute | undefined;
+  if (col) {
+    for (let i = 0; i < col.count; i++) {
+      const r = col.getX(i);
+      col.setXYZ(i, r, r, r);
+    }
+    col.needsUpdate = true;
+  }
   // Centre it on its own length so the tumble spins about the middle.
   merged.translate(0, 0, -0.0195);
   return merged;

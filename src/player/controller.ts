@@ -333,6 +333,11 @@ export class PlayerController implements System {
   private dip: Spring = { x: 0, v: 0 };
   private rollSpring: Spring = { x: 0, v: 0 };
   private lastSimPos = new THREE.Vector3();
+  /** Body and eye at the START of the last fixed step: the camera renders
+   *  between this and the current state by the engine's alpha, so motion is
+   *  continuous instead of advancing in 1/60 s quanta. */
+  private readonly prevPos = new THREE.Vector3();
+  private prevEye = MOVE.eyeStand;
   // Scratch — reused every tick so the movement path allocates nothing.
   private readonly wish = new THREE.Vector3();
   private readonly delta = new THREE.Vector3();
@@ -351,6 +356,7 @@ export class PlayerController implements System {
   ) {
     this.position = spawn.clone();
     this.lastSimPos.copy(this.position);
+    this.prevPos.copy(this.position);
     this.fallPeakY = this.position.y;
     this.baseFov = camera.fov;
     const e = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
@@ -382,6 +388,8 @@ export class PlayerController implements System {
     this.climbBlocked = false;
     this.slopeTick = 0;
     this.lastSimPos.copy(this.position);
+    this.prevPos.copy(this.position);
+    this.prevEye = this.eye;
   }
 
   fixedUpdate(dt: number): void {
@@ -391,6 +399,8 @@ export class PlayerController implements System {
     if (this.position.distanceToSquared(this.lastSimPos) > MOVE.teleportEpsilon ** 2) {
       this.resetMomentum();
     }
+    this.prevPos.copy(this.position);
+    this.prevEye = this.eye;
 
     this.jumpTimer = Math.max(0, this.jumpTimer - dt);
     this.hardLandTimer = Math.max(0, this.hardLandTimer - dt);
@@ -681,7 +691,7 @@ export class PlayerController implements System {
     this.onLand?.(impact, this.landingImpact01);
   }
 
-  update(dt: number): void {
+  update(dt: number, alpha = 1): void {
     // Mouse look (per render frame for responsiveness)
     const look = this.input.consumeLook();
     const sens = this.ads ? MOVE.lookSensAds : MOVE.lookSens;
@@ -732,10 +742,18 @@ export class PlayerController implements System {
     );
     this.camera.quaternion.setFromEuler(this.euler);
     this.right.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    // Interpolate the body between the last two fixed steps. A jump larger
+    // than any one step can move the body (a teleport, a test hook) snaps.
+    let k = Math.min(1, Math.max(0, alpha));
+    if (this.prevPos.distanceToSquared(this.position) > 1.5 * 1.5) k = 1;
+    const px = this.prevPos.x + (this.position.x - this.prevPos.x) * k;
+    const py = this.prevPos.y + (this.position.y - this.prevPos.y) * k;
+    const pz = this.prevPos.z + (this.position.z - this.prevPos.z) * k;
+    const eye = this.prevEye + (this.eye - this.prevEye) * k;
     this.camera.position.set(
-      this.position.x + this.right.x * (leanOffset + bobX),
-      this.position.y + this.eye + bobY + this.dip.x,
-      this.position.z + this.right.z * (leanOffset + bobX)
+      px + this.right.x * (leanOffset + bobX),
+      py + eye + bobY + this.dip.x,
+      pz + this.right.z * (leanOffset + bobX)
     );
   }
 }

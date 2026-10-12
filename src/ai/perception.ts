@@ -23,6 +23,8 @@ export interface TargetMemory {
   checkedT: number;
   /** Sim time continuous sight began — drives reaction and aim settling. */
   contactT: number;
+  /** Sim time a check last came back NOT seen (terrain or ray blocked). */
+  blockedT: number;
   /** 0..1. Reaches 1 after `reactionS` of sight; the trigger unlocks at 1. */
   awareness: number;
   /** Decaying total of damage received from this target. */
@@ -35,6 +37,28 @@ export interface TargetMemory {
 
 const PERCEPTION_DT = [0.25, 0.4, 0.7];
 
+/**
+ * How long an unconfirmed sighting stays "visible". Never shorter than one
+ * perception period plus a margin: at LOD2 the 0.7 s tick outran a fixed 0.5 s
+ * window, so every tick cleared the flag, the ray set it again and contactT was
+ * re-stamped, and aim never settled for a bot far from the camera.
+ */
+function staleAfter(lod: number): number {
+  return Math.max(0.5, PERCEPTION_DT[Math.min(lod, PERCEPTION_DT.length - 1)] + 0.1);
+}
+
+/** Ground profiles (terrainBlocks) one perception tick may spend. */
+const MAX_PROFILES = 4;
+
+/**
+ * Where the bot believes the threat is. A target known only by ear has no
+ * sighting (lastSeenPos is still the origin from newMemory), so the freshest
+ * cue wins: the heard bearing when it is newer than the last sighting.
+ */
+export function threatPos(mem: TargetMemory): THREE.Vector3 {
+  return mem.heardT > mem.lastSeenT ? mem.heardPos : mem.lastSeenPos;
+}
+
 function newMemory(cid: number): TargetMemory {
   return {
     cid,
@@ -44,6 +68,7 @@ function newMemory(cid: number): TargetMemory {
     lastSeenVel: new THREE.Vector3(),
     checkedT: -999,
     contactT: -999,
+    blockedT: -999,
     awareness: 0,
     damage: 0,
     damageT: -999,
@@ -54,6 +79,7 @@ function newMemory(cid: number): TargetMemory {
 
 const _self = new THREE.Vector3();
 const _tgt = new THREE.Vector3();
+const _tgtHead = new THREE.Vector3();
 
 interface Candidate {
   c: Combatant;
@@ -66,6 +92,8 @@ export class Perception {
   readonly memory = new Map<number, TargetMemory>();
   private clock: number;
   private candidates: Candidate[] = [];
+  /** Reused candidate records: perception runs for every bot several times a second. */
+  private pool: Candidate[] = [];
   /** Diagnostics. */
   raysThisTick = 0;
 
@@ -135,7 +163,12 @@ export class Perception {
     const t = ctx.time;
 
     // Continuous decay, every tick, so reaction and memory are smooth.
+    // The staleness reset lives here, not in the candidate loop: a target that
+    // walked out of viewRange, died or was parked never reaches that loop, and
+    // used to stay "visible" (aim on its TRUE position) indefinitely.
+    const stale = staleAfter(lodLevel);
     for (const m of this.memory.values()) {
+      if (m.visible && t - m.checkedT > stale) m.visible = false;
       if (m.visible) {
         m.awareness = Math.min(1, m.awareness + dt / Math.max(0.05, profile.reactionS));
       } else {
@@ -165,9 +198,9 @@ export class Perception {
       if (dist > profile.viewRange) continue;
 
       const mem = this.ensure(c.cid);
-      // Anything not re-confirmed within half a second is no longer "visible";
-      // memory takes over from here.
-      if (t - mem.checkedT > 0.5) mem.visible = false;
+      // Anything not re-confirmed within one perception window is no longer
+      // "visible"; memory takes over from here.
+      if (t - mem.checkedT > stale) mem.visible = false;
 
       const inv = dist > 0.001 ? 1 / dist : 0;
       const dot = (dx * fwdX + dz * fwdZ) * inv;
@@ -190,39 +223,88 @@ export class Perception {
       priority += Math.max(0, dot) * 120; // nearer the crosshair, checked first
       // Somebody who just fired is louder than somebody sneaking.
       if (t - c.lastFiredT < 1.2) priority += 140;
-      this.candidates.push({ c, mem, dist, priority });
+      let cand = this.pool[this.candidates.length];
+      if (!cand) {
+        cand = { c, mem, dist, priority };
+        this.pool.push(cand);
+      } else {
+        cand.c = c;
+        cand.mem = mem;
+        cand.dist = dist;
+        cand.priority = priority;
+      }
+      this.candidates.push(cand);
     }
 
     if (this.candidates.length === 0) return;
     this.candidates.sort((a, b) => b.priority - a.priority);
 
     const maxChecks = engagedCid >= 0 ? 3 : 2;
+    const period = PERCEPTION_DT[Math.min(lodLevel, PERCEPTION_DT.length - 1)];
     let checks = 0;
+    let profiles = 0;
     for (const cand of this.candidates) {
       if (checks >= maxChecks) break;
+      // Terrain-blocked candidates never count toward maxChecks, so without a
+      // cap a crowded cone paid a full ground profile for every one of them.
+      // Candidates are priority-sorted: the ones that matter go first.
+      if (profiles >= MAX_PROFILES) break;
+      profiles++;
       chestOf(cand.c, _tgt);
       // Ground profile first — it is an order of magnitude cheaper than a full
       // raycast and it settles a large fraction of long sight lines without
       // touching the ray budget at all.
-      if (terrainBlocks(ctx.hf, _self, _tgt)) {
-        cand.mem.checkedT = t;
-        cand.mem.visible = false;
-        continue;
+      let seen = false;
+      let rayed = false;
+      if (!terrainBlocks(ctx.hf, _self, _tgt)) {
+        if (!ctx.budget.take(1)) break;
+        checks++;
+        this.raysThisTick++;
+        rayed = true;
+        seen = losClear(ctx.world, _self, _tgt, self.capsuleId, cand.c.capsuleId, 0.5);
       }
-      if (!ctx.budget.take(1)) break;
-      checks++;
-      this.raysThisTick++;
-
-      const seen = losClear(ctx.world, _self, _tgt, self.capsuleId, cand.c.capsuleId, 0.5);
+      if (!seen) {
+        // Second point at the target's head (xint audit2): a crouched chest
+        // sits at 0.67 m with the eye at 1.05 m, so a body behind 0.67-1.0 m
+        // cover sees and shoots over it while the chest ray says blocked. One
+        // extra ray, only for blocked candidates, inside budget and maxChecks.
+        eyeOf(cand.c, _tgtHead);
+        _tgtHead.y -= 0.05;
+        if (!terrainBlocks(ctx.hf, _self, _tgtHead) && checks < maxChecks) {
+          if (!ctx.budget.take(1)) {
+            // Chest unprobed: a missed window, memory untouched. Chest blocked
+            // by a real ray: that negative stands.
+            if (rayed) {
+              cand.mem.checkedT = t;
+              cand.mem.visible = false;
+              cand.mem.blockedT = t;
+            }
+            break;
+          }
+          checks++;
+          this.raysThisTick++;
+          seen = losClear(ctx.world, _self, _tgtHead, self.capsuleId, cand.c.capsuleId, 0.5);
+        }
+      }
       cand.mem.checkedT = t;
       if (seen) {
-        if (!cand.mem.visible) cand.mem.contactT = t;
+        // A gap of one missed window (ray budget denied, maxChecks/profile cap)
+        // is still continuous sight; a real negative check (blockedT after the
+        // last sighting) or a gap longer than one missed window restarts
+        // reaction and settling (simchar-2). Real 2-period gaps at LOD0/1/2 are
+        // 0.533/0.867/1.467 s, under 2 * period + 0.15.
+        if (
+          !cand.mem.visible &&
+          (cand.mem.blockedT > cand.mem.lastSeenT || t - cand.mem.lastSeenT > 2 * period + 0.15)
+        )
+          cand.mem.contactT = t;
         cand.mem.visible = true;
         cand.mem.lastSeenT = t;
         cand.mem.lastSeenPos.copy(cand.c.pos);
         cand.mem.lastSeenVel.copy(cand.c.vel);
       } else {
         cand.mem.visible = false;
+        cand.mem.blockedT = t;
       }
     }
   }

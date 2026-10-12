@@ -85,6 +85,16 @@ interface Arc {
   half: number;
   /** Seconds since the hit. */
   age: number;
+  /**
+   * The wedge rendered once at full opacity (all three passes), cropped to
+   * its bbox. Its shape depends only on bearing, half-width and the radii, so
+   * it is rebuilt on add/merge/resize, never per frame; a frame only changes
+   * globalAlpha on one drawImage.
+   */
+  sprite?: HTMLCanvasElement | null;
+  bx?: number;
+  by?: number;
+  dirty?: boolean;
 }
 
 export class DamageArcs {
@@ -124,6 +134,7 @@ export class DamageArcs {
     this.scratch.width = s;
     this.scratch.height = s;
     centreSquare(this.canvas, this.half);
+    for (const a of this.arcs) a.dirty = true;
     this.paint();
   }
 
@@ -151,11 +162,12 @@ export class DamageArcs {
         a.peak = Math.max(a.peak, peak);
         a.half = Math.max(a.half, half);
         a.age = 0;
+        a.dirty = true;
         this.paint();
         return;
       }
     }
-    this.arcs.push({ bearing, peak, half, age: 0 });
+    this.arcs.push({ bearing, peak, half, age: 0, dirty: true });
     if (this.arcs.length > MAX_ARCS) {
       this.arcs.sort((x, y) => x.age - y.age).length = MAX_ARCS;
     }
@@ -256,39 +268,59 @@ export class DamageArcs {
     this.canvas.style.display = 'block';
     this.painted = true;
 
-    const sc = this.sctx;
     for (const a of this.arcs) {
       const base = a.peak * this.envelope(a.age);
       if (base <= 0.01) continue;
-      // Screen up is -Y, i.e. canvas angle -90deg.
-      const mid = a.bearing - Math.PI / 2;
-      const h = a.half;
-      const [bx0, by0, bx1, by1] = this.bbox(mid, h);
-      const bw = bx1 - bx0;
-      const bh = by1 - by0;
-      if (bw <= 0 || bh <= 0) continue;
-
-      sc.globalCompositeOperation = 'source-over';
-      sc.clearRect(bx0, by0, bw, bh);
-      // Pass 1: a HALO-wider darkening wedge. It does two jobs at once - it
-      // gives the hot pass a neutral ground to composite against (so the red
-      // stays red over blue sky instead of going mauve) and it separates the
-      // whole mark from the world by luminance, which no single translucent
-      // colour can do against both a bright sky and dark olive.
-      sc.fillStyle = this.radial(sc, '0,0,0', DARK_A, this.rIn - HALO, this.rOut + HALO);
-      this.wedgePath(sc, mid, h, this.rIn - HALO, this.rOut + HALO);
-      sc.fill();
-      // Pass 2: the hot pass, inside the halo.
-      sc.fillStyle = this.radial(sc, PAL.wedge, HOT_A, this.rIn, this.rOut);
-      this.wedgePath(sc, mid, h, this.rIn, this.rOut);
-      sc.fill();
-      // Pass 3: angular falloff to zero at both ends, as an alpha mask.
-      this.angularMask(sc, mid, h, bx0, by0, bw, bh);
-
+      if (a.dirty || a.sprite === undefined) this.renderSprite(a);
+      if (!a.sprite) continue;
       c.globalAlpha = base;
-      c.drawImage(this.scratch, bx0, by0, bw, bh, bx0, by0, bw, bh);
+      c.drawImage(a.sprite, a.bx ?? 0, a.by ?? 0);
     }
     c.globalAlpha = 1;
+  }
+
+  /** Builds one wedge's full-opacity sprite. Runs on add/merge/resize only. */
+  private renderSprite(a: Arc): void {
+    a.dirty = false;
+    // Screen up is -Y, i.e. canvas angle -90deg.
+    const mid = a.bearing - Math.PI / 2;
+    const h = a.half;
+    const [bx0, by0, bx1, by1] = this.bbox(mid, h);
+    const bw = bx1 - bx0;
+    const bh = by1 - by0;
+    if (bw <= 0 || bh <= 0) {
+      a.sprite = null;
+      return;
+    }
+    const sc = this.sctx;
+    sc.globalCompositeOperation = 'source-over';
+    sc.clearRect(bx0, by0, bw, bh);
+    // Pass 1: a HALO-wider darkening wedge. It does two jobs at once - it
+    // gives the hot pass a neutral ground to composite against (so the red
+    // stays red over blue sky instead of going mauve) and it separates the
+    // whole mark from the world by luminance, which no single translucent
+    // colour can do against both a bright sky and dark olive.
+    sc.fillStyle = this.radial(sc, '0,0,0', DARK_A, this.rIn - HALO, this.rOut + HALO);
+    this.wedgePath(sc, mid, h, this.rIn - HALO, this.rOut + HALO);
+    sc.fill();
+    // Pass 2: the hot pass, inside the halo.
+    sc.fillStyle = this.radial(sc, PAL.wedge, HOT_A, this.rIn, this.rOut);
+    this.wedgePath(sc, mid, h, this.rIn, this.rOut);
+    sc.fill();
+    // Pass 3: angular falloff to zero at both ends, as an alpha mask.
+    this.angularMask(sc, mid, h, bx0, by0, bw, bh);
+
+    const sp = a.sprite ?? document.createElement('canvas');
+    if (sp.width !== bw || sp.height !== bh) {
+      sp.width = bw;
+      sp.height = bh;
+    }
+    const g = sp.getContext('2d')!;
+    g.clearRect(0, 0, bw, bh);
+    g.drawImage(this.scratch, bx0, by0, bw, bh, 0, 0, bw, bh);
+    a.sprite = sp;
+    a.bx = bx0;
+    a.by = by0;
   }
 
   /**

@@ -7,8 +7,10 @@ export interface System {
   update?(dt: number, alpha: number): void;
 }
 
-const FIXED_DT = 1 / 60;
-const MAX_STEPS = 5;
+/** Fixed simulation step (s). Exported so mirrors of the accumulator (match.ts) stay in sync. */
+export const FIXED_DT = 1 / 60;
+/** Max fixed steps per render frame before the accumulator is dropped. */
+export const MAX_STEPS = 5;
 
 /**
  * Render/update loop with a fixed 60Hz simulation step decoupled from the
@@ -62,11 +64,17 @@ export class Engine {
 
   private tick(): void {
     const now = performance.now();
-    let frame = (now - this.last) / 1000;
+    const raw = (now - this.last) / 1000;
     this.last = now;
-    if (frame > 0.25) frame = 0.25; // tab-switch hitch guard
-    this.frameTimes.push(frame);
-    if (this.frameTimes.length > 4000) this.frameTimes.splice(0, 2000);
+    // Tab-switch hitch guard for the SIMULATION only. The bench statistics
+    // record the raw interval: clamping them as well meant the bench's 1% low
+    // could never read below 4.0 fps and avgFps over-read whenever a frame took
+    // longer than 250 ms.
+    const frame = raw > 0.25 ? 0.25 : raw;
+    this.frameTimes.push(raw);
+    // Bounded only as a leak guard (~20 min at 60 fps); a 30 s bench window
+    // never reaches it, so stats() sees every frame since resetStats().
+    if (this.frameTimes.length > 72000) this.frameTimes.splice(0, 36000);
 
     this.accumulator += frame;
     let steps = 0;
@@ -84,21 +92,33 @@ export class Engine {
     else this.renderer.render(this.scene, this.camera);
   }
 
-  /** Frame-time stats over the last `seconds` of samples (for the bench). */
-  stats(seconds = 30): { avgFps: number; p1Low: number; frames: number } {
-    let total = 0;
-    let count = 0;
-    for (let i = this.frameTimes.length - 1; i >= 0 && total < seconds; i--) {
-      total += this.frameTimes[i];
-      count++;
+  /**
+   * Frame-time stats over raw (unclamped) frame times. With no argument it
+   * covers EVERY frame since resetStats(): the bench clock advances on the
+   * clamped dt, so a "last N seconds of summed raw time" window would drop the
+   * earliest measured frames whenever a hitch exceeded the clamp. Pass
+   * `seconds` for a trailing window instead. maxFrameMs and over41ms (frames
+   * slower than 24 fps) expose hitches the 1% low can average away.
+   */
+  stats(seconds?: number): { avgFps: number; p1Low: number; frames: number; maxFrameMs: number; over41ms: number } {
+    let count = this.frameTimes.length;
+    if (seconds !== undefined) {
+      let total = 0;
+      count = 0;
+      for (let i = this.frameTimes.length - 1; i >= 0 && total < seconds; i--) {
+        total += this.frameTimes[i];
+        count++;
+      }
     }
     const window_ = this.frameTimes.slice(this.frameTimes.length - count);
-    if (window_.length === 0) return { avgFps: 0, p1Low: 0, frames: 0 };
+    if (window_.length === 0) return { avgFps: 0, p1Low: 0, frames: 0, maxFrameMs: 0, over41ms: 0 };
     const avg = window_.reduce((a, b) => a + b, 0) / window_.length;
     const sorted = [...window_].sort((a, b) => b - a); // worst first
     const p1Count = Math.max(1, Math.floor(sorted.length * 0.01));
     const p1Avg = sorted.slice(0, p1Count).reduce((a, b) => a + b, 0) / p1Count;
-    return { avgFps: 1 / avg, p1Low: 1 / p1Avg, frames: window_.length };
+    let over = 0;
+    for (const t of window_) if (t > 0.0417) over++;
+    return { avgFps: 1 / avg, p1Low: 1 / p1Avg, frames: window_.length, maxFrameMs: sorted[0] * 1000, over41ms: over };
   }
 
   resetStats(): void {

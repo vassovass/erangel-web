@@ -203,6 +203,49 @@ vec2 vegWind(vec3 iorg, float t, float phase, float amp) {
 }
 `;
 
+/**
+ * Distance LOD for the leaf-cluster cards (perf pass, 2026-10-13).
+ *
+ * Every crown carries ~24 cards and they are the single most expensive thing
+ * in the frame, yet past the detail radius a crown is a 10-20 px blob. Each
+ * card carries a LOD key (an independent per-card hash packed into the
+ * fractional part of aTile, so it is NOT correlated with the value jitter on
+ * aRand and the surviving population keeps the same mean colour). Over the
+ * band uLod.x..uLod.y the live keep fraction falls from 1 to uLod.z; a card
+ * whose key exceeds it SHRINKS to nothing over a 0.1-wide key window rather
+ * than popping, and the survivors GROW by uLodGrow so the crown keeps its
+ * coverage. Distance is measured from uLodEye (the MAIN camera), so the shadow
+ * pass thins exactly the same cards as the beauty pass. uLod.z >= 1 disables
+ * it, which is what the ultra review budget runs.
+ */
+const FOLIAGE_LOD = /* glsl */ `
+uniform vec3 uLodEye;
+uniform vec3 uLod;
+uniform float uLodGrow;
+float foliageLodScale(vec3 centre, float key) {
+  if (uLod.z >= 1.0) return 1.0;
+  float t = smoothstep(uLod.x, uLod.y, distance(uLodEye.xz, centre.xz));
+  float keep = mix(1.0, uLod.z, t);
+  float alive = 1.0 - smoothstep(keep, keep + 0.1, key);
+  return alive * mix(1.0, uLodGrow, t);
+}
+`;
+
+/** Uniform block the foliage beauty and depth materials SHARE (one object). */
+export interface FoliageLodUniforms {
+  uLodEye: THREE.IUniform<THREE.Vector3>;
+  uLod: THREE.IUniform<THREE.Vector3>;
+  uLodGrow: THREE.IUniform<number>;
+}
+
+export function foliageLodUniforms(start: number, end: number, keep: number, grow: number): FoliageLodUniforms {
+  return {
+    uLodEye: { value: new THREE.Vector3() },
+    uLod: { value: new THREE.Vector3(start, end, keep) },
+    uLodGrow: { value: grow },
+  };
+}
+
 function baseUniforms(p: VegLightParams, extra: Record<string, THREE.IUniform>): Record<string, THREE.IUniform> {
   return THREE.UniformsUtils.merge([
     THREE.UniformsLib.lights,
@@ -640,6 +683,8 @@ export interface FoliageOpts extends VegLightParams {
   windAmp: number;
   /** Distance over which crowns lift and desaturate toward the haze. */
   aerial: THREE.Vector2;
+  /** Shared distance-LOD uniforms (same objects in the depth twin). */
+  lod: FoliageLodUniforms;
 }
 
 export function foliageCardMaterial(o: FoliageOpts): THREE.ShaderMaterial {
@@ -660,11 +705,12 @@ export function foliageCardMaterial(o: FoliageOpts): THREE.ShaderMaterial {
       #include <fog_pars_vertex>
       ${NOISE}
       ${WIND}
+      ${FOLIAGE_LOD}
       uniform float uTime;
       uniform float uTileStep;
       uniform float uWindAmp;
       attribute float aRand;
-      attribute float aTile;
+      attribute float aTile;   // integer atlas tile + LOD key * 0.98 in the fraction
       attribute vec4 aCore;   // xyz = crown centre (world), w = crown radius
       varying vec2 vUv;
       varying vec3 vN;
@@ -677,11 +723,13 @@ export function foliageCardMaterial(o: FoliageOpts): THREE.ShaderMaterial {
       void main() {
         float flip = step(0.5, fract(aRand * 5.77));
         float u = mix(uv.x, 1.0 - uv.x, flip);
-        vUv = vec2((mix(0.006, 0.994, u) + aTile) * uTileStep, uv.y);
+        float tileI = floor(aTile);
+        vUv = vec2((mix(0.006, 0.994, u) + tileI) * uTileStep, uv.y);
 
         vec4 wp4 = modelMatrix * instanceMatrix * vec4(position, 1.0);
         vec3 wpos = wp4.xyz;
         vec3 centre = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        wpos = centre + (wpos - centre) * foliageLodScale(centre, (aTile - tileI) / 0.98);
 
         // Canopy sway: whole clusters swing, amplitude rising with height above
         // the crown core so a crown does not shear.
@@ -753,7 +801,13 @@ export function foliageCardMaterial(o: FoliageOpts): THREE.ShaderMaterial {
         // in cycle 4 so no crown pixel can resolve below the ambient — a third
         // of the crowns were rendering as near-black masses beside mid-green
         // neighbours in the same treeline, which no sunlit woodland ever shows.
-        albedo = max(albedo, vec3(0.110, 0.130, 0.100));
+        // The hard per-channel max() sat above most of the leaf atlas in linear
+        // space and flattened every oak, pine and shrub card to one constant
+        // colour. A soft knee instead: texels under the floor keep 40% of their
+        // own variation and land between 0.6x and 1x of it, order-preserved and
+        // continuous at the floor, so crowns still cannot resolve to black.
+        vec3 kFloor = vec3(0.110, 0.130, 0.100);
+        albedo = mix(kFloor * 0.6 + albedo * 0.4, albedo, step(kFloor, albedo));
 
         // Interior of the crown is occluded; the outside catches the sky, and
         // the top of the crown catches more than the underside. The floor came
@@ -782,6 +836,9 @@ export function foliageCardMaterial(o: FoliageOpts): THREE.ShaderMaterial {
     `,
   });
   mat.uniforms.uMap.value = o.atlas;
+  // Assigned AFTER construction: baseUniforms() clones what it merges, and the
+  // depth twin has to read the very same LOD uniform objects.
+  Object.assign(mat.uniforms, o.lod);
   return mat;
 }
 
@@ -798,10 +855,12 @@ export function foliageDepthMaterial(o: FoliageOpts, timeUniform: THREE.IUniform
       uMap: { value: o.atlas },
       uTileStep: { value: 1 / o.tiles },
       uWindAmp: { value: o.windAmp },
+      ...o.lod,
     },
     vertexShader: /* glsl */ `
       ${NOISE}
       ${WIND}
+      ${FOLIAGE_LOD}
       uniform float uTime;
       uniform float uTileStep;
       uniform float uWindAmp;
@@ -812,8 +871,11 @@ export function foliageDepthMaterial(o: FoliageOpts, timeUniform: THREE.IUniform
       void main() {
         float flip = step(0.5, fract(aRand * 5.77));
         float u = mix(uv.x, 1.0 - uv.x, flip);
-        vUv = vec2((mix(0.006, 0.994, u) + aTile) * uTileStep, uv.y);
+        float tileI = floor(aTile);
+        vUv = vec2((mix(0.006, 0.994, u) + tileI) * uTileStep, uv.y);
         vec3 wpos = (modelMatrix * instanceMatrix * vec4(position, 1.0)).xyz;
+        vec3 centre = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        wpos = centre + (wpos - centre) * foliageLodScale(centre, (aTile - tileI) / 0.98);
         float lift = clamp((wpos.y - aCore.y) / max(aCore.w, 0.2) * 0.4 + 0.6, 0.0, 1.5);
         wpos.xz += vegWind(aCore.xyz, uTime, aRand, uWindAmp) * lift;
         gl_Position = projectionMatrix * viewMatrix * vec4(wpos, 1.0);

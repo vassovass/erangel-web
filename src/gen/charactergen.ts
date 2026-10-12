@@ -14,6 +14,7 @@ import {
   SURF_CLOTH,
   SURF_GUNWOOD,
   SURF_HAIR,
+  SURF_GLOVE,
   SURF_HELMET,
   SURF_LEATHER,
   SURF_METAL,
@@ -240,6 +241,26 @@ const HOLD: HoldPose = (() => {
   };
 })();
 
+// Palm centres in their forearm's BIND space (overnight char c2). The support
+// palm landed 4.8cm past the forearm loft's end (3.3cm down the axis, 2-3cm
+// off it), so the left arm ended in a bare capped stump with the glove floating
+// beyond it. Each forearm now carries one more wrist ring 60% of the way to
+// its own palm, which closes that gap by construction for every pose (the
+// hands are rigid on farmL/farmR).
+const WRIST_T = 0.6;
+const PALM_L = new THREE.Vector3(RIFLE_X + 0.002, SUPPORT_Y - 0.030, SUPPORT_Z).applyMatrix4(HOLD.supportXf);
+const PALM_R = new THREE.Vector3(RIFLE_X - 0.034, GRIP_Y, GRIP_Z).applyMatrix4(HOLD.rifleXf);
+function wristRing(side: number, end: LoftRing): LoftRing {
+  const p = side > 0 ? PALM_L : PALM_R;
+  const cx = end.cx ?? 0, cz = end.cz ?? 0;
+  return {
+    y: end.y + (p.y - end.y) * WRIST_T,
+    rx: 0.033, rz: 0.032,
+    cx: cx + (p.x - cx) * WRIST_T,
+    cz: cz + (p.z - cz) * WRIST_T,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Palette
 // ---------------------------------------------------------------------------
@@ -290,7 +311,6 @@ const CIVIL_TOP_HUES = [
   0xbdb9b0, // grey-white tee
   0x454e63, // navy work shirt
   0x6d5344, // worn rust jacket (pulled well off flesh)
-  0x5a5060, // dull plum shell
 ];
 const CIVIL_PANT_HUES = [
   0x4a5a68, // blue jeans
@@ -313,13 +333,30 @@ const PACK_HUES = [0x6c6852, 0x565b4c, 0x5c5844, 0x4a4a44];
  * hold a TRUE near-black (vest, boots, pack) against a TRUE light (skin, jacket,
  * rolled sleeve); both ends of that ladder are restored here.
  */
-const JACKET_LUMA = [0.47, 0.43, 0.39, 0.35, 0.32];
+const JACKET_LUMA = [0.51, 0.47, 0.44, 0.40, 0.37];
 
 // The weapon is a dark anchor of the silhouette, never a highlight. Nothing on
 // a PUBG character is brighter than the field it is standing on.
-const METAL = toneAt(0x8f949a, 0.20);
-const GUNWOOD = toneAt(0x8a5a33, 0.16);
-const POLY = toneAt(0x3f423c, 0.075);
+//
+// Overnight char cycle 1: every luma on this page is sRGB, and toneAt() stores
+// LINEAR, so a "0.075" polymer was a linear albedo of 0.0065 and a 0.086 vest
+// 0.008 - darker than charcoal (real black cloth, asphalt and charcoal measure
+// 0.03-0.05 linear). Under the ~2-4 irradiance shade-side probe that lands
+// below the ACES toe at exactly RGB 0, so trousers, vest and rifle rendered as
+// solid black cut-outs on every backlit bot and no AO, wrap or fold gradient
+// could show. The dark slots now sit at linear 0.03-0.05 (sRGB 0.19-0.25):
+// still the darkest things on the figure, but inside the range where form
+// survives the tone curve.
+//
+// Overnight char c2: the receiver is a CONDUCTOR again (see SURF_METAL), so its
+// base colour is F0, not albedo: ~0.46 sRGB = ~0.18 linear, a dark parkerised
+// steel with no diffuse term. The furniture drops to a dark walnut (0.17): at
+// 0.285 the 0x8a5a33 handguard sat inside the skin hue band and merged with a
+// bare forearm into one peach bar, and it baked to ~0.29 against a jacket that
+// bakes as low as ~0.29 (GUNWOOD >= JACKET on seed 939).
+const METAL = toneAt(0x8f949a, 0.46);
+const GUNWOOD = toneAt(0x5a2e16, 0.17);
+const POLY = toneAt(0x3f423c, 0.205);
 
 interface CharSpec {
   skin: THREE.Color;
@@ -339,6 +376,8 @@ interface CharSpec {
   hasPack: boolean;
   rolled: boolean;
   civilian: boolean;
+  /** Dark top over lighter trousers (the ladder audit swaps its light rung). */
+  inverted: boolean;
   bulk: number;
   shoulder: number;
   scale: number;
@@ -373,7 +412,6 @@ const JACKET_FALLBACK = [
   0x5e6a72, // dark slate
   0x4e5a63, // navy work
   0x6a6f5c, // moss
-  0x5d5a66, // dull plum
 ];
 
 /**
@@ -396,29 +434,63 @@ function readsAsFlesh(c: THREE.Color, skin: THREE.Color): boolean {
   return chromaDist(c, skin) < 0.11 || d[0] - d[2] > 0.085;
 }
 
+// Shared field-dirt hue (overnight char c2). Every garment's HUE takes a 12%
+// mix toward it before toneAt() sets its value, so a squad shares one worn,
+// dusty cast instead of reading as freshly dyed costume colours. Hue only: the
+// value ladder is untouched because toneAt rescales luma afterwards.
+const DIRT_HEX = 0x6b5a45;
+function dirtied(hex: number, t = 0.12): number {
+  const ch = (h: number, sh: number): number => (h >> sh) & 0xff;
+  const m = (sh: number): number => Math.round(ch(hex, sh) + (ch(DIRT_HEX, sh) - ch(hex, sh)) * t);
+  return (m(16) << 16) | (m(8) << 8) | m(0);
+}
+
 function specFor(seed: number): CharSpec {
   const civilian = draw(seed, 40) < 0.45;
-  const jacketL = pick(JACKET_LUMA, seed, 30);
+  // Overnight char c2: about a third of the civilian wardrobe runs an INVERTED
+  // ladder - a genuinely dark top (the black tee, the navy shirt) over lighter
+  // trousers. One fixed light-over-mid structure on every bot made the squad
+  // read as clones, and toneAt() was rescaling a black tee to a 0.37-0.51 grey.
+  const inverted = civilian && draw(seed, 43) < 0.35;
+  const topHex = pick(civilian ? CIVIL_TOP_HUES : JACKET_HUES, seed, 12);
+  // Blue-purple tops are capped: rescaled to the brightest slot they turn into
+  // the lavender and pink "pyjama" tops the panel called out.
+  const bluish = (topHex & 0xff) > ((topHex >> 16) & 0xff) + 6;
+  let jacketL = pick(JACKET_LUMA, seed, 30);
+  if (bluish) jacketL = Math.min(jacketL, 0.44);
   // A true two-and-a-half stop drop to the trousers. 0.185 put pants inside the
   // jacket's own band and left the figure one value.
-  const pantsL = clamp(jacketL - 0.20 - draw(seed, 31) * 0.04, 0.125, 0.330);
+  // Overnight c1: the drop is ~0.11 sRGB, about a stop and a half in linear at
+  // this end of the curve. c2 widens the trouser range to 0.225-0.36 (the
+  // floor keeps the boot and vest under it above the ACES-toe cut-out line).
+  let pantsL = clamp(jacketL - 0.105 - draw(seed, 31) * 0.07, 0.225, 0.360);
+  if (inverted) {
+    jacketL = 0.19 + draw(seed, 30) * 0.06;
+    pantsL = 0.33 + draw(seed, 31) * 0.07;
+  }
+  // The LIGHTER garment is the ladder's top rung on either structure.
+  const lightL = Math.max(jacketL, pantsL);
   // The rig has to stay the dark anchor. Bound it to the trousers rather than
-  // to a fixed band: on the darkest-trouser seeds a free 0.088-0.122 vest
-  // crosses PANTS after AO and the ladder audit catches it.
-  const vestL = clamp(Math.min(0.086 + draw(seed, 32) * 0.030, pantsL - 0.045), 0.058, 0.116);
-  const packL = 0.122 + draw(seed, 33) * 0.050;
-  const bootL = 0.058 + draw(seed, 34) * 0.026;
-  const helmetL = 0.118 + draw(seed, 35) * 0.088; // capped well under the jacket
+  // to a fixed band: on the darkest-trouser seeds a free vest crosses PANTS
+  // after AO and the ladder audit catches it.
+  const vestL = clamp(Math.min(0.195 + draw(seed, 32) * 0.035, pantsL - 0.050), 0.170, 0.230);
+  const packL = Math.min(0.215 + draw(seed, 33) * 0.045, lightL - 0.09);
+  const bootL = Math.max(0.170, Math.min(0.190 + draw(seed, 34) * 0.030, pantsL - 0.05));
+  // capped well under the lighter garment
+  const helmetL = Math.min(0.235 + draw(seed, 35) * 0.075, lightL - 0.10);
   // SKIN MAY NEVER OUT-VALUE THE GARMENT. Cycle 3 authored skin at 0.345-0.425
   // against a jacket at 0.32-0.47, so on a large fraction of seeds the brightest
   // surface on a battle-royale character was its own bare arm — spot-ability at
   // 20-40m then came down to RNG skin luma rather than to cover or movement.
   // Exposed skin is now the head, neck and (on rolled seeds) the forearm only,
-  // and all of it sits a clear step UNDER whatever is covering the trunk.
+  // and all of it sits a clear step UNDER the lighter garment.
+  // Overnight c2: the step is back to 0.095. The baked jacket loses 0.06-0.10
+  // to grime, camo and AO while skin loses almost nothing, so 0.075 let skin
+  // reach the jacket on 6 of 1500 seeds.
   const skinL = clamp(
-    Math.min(0.300 + draw(seed, 36) * 0.065, jacketL - 0.095),
-    0.150,
-    0.365
+    Math.min(0.315 + draw(seed, 36) * 0.070, lightL - 0.095),
+    0.250,
+    0.400
   );
 
   // Garments take a TIGHTER chroma ceiling than the default: a top is the
@@ -426,13 +498,13 @@ function specFor(seed: number): CharSpec {
   // pouch reads as a costume across a whole chest. Skin keeps the looser cap —
   // desaturating a face to 0.22 chroma turns it grey.
   const skin = toneAt(pick(SKIN_HUES, seed, 11), skinL, 0.34);
-  let jacket = toneAt(pick(civilian ? CIVIL_TOP_HUES : JACKET_HUES, seed, 12), jacketL, 0.21);
+  let jacket = toneAt(dirtied(topHex), jacketL, 0.21);
   // Hard guard, not a palette hope.
-  if (readsAsFlesh(jacket, skin)) {
-    jacket = toneAt(pick(JACKET_FALLBACK, seed, 41), jacketL, 0.21);
+  if (readsAsFlesh(jacket, skin) || (inverted && chromaDist(jacket, skin) < 0.16)) {
+    jacket = toneAt(dirtied(pick(JACKET_FALLBACK, seed, 41)), jacketL, 0.21);
   }
   const boot = toneAt(pick(BOOT_HUES, seed, 16), bootL);
-  const vest = toneAt(pick(VEST_HUES, seed, 15), vestL);
+  const vest = toneAt(dirtied(pick(VEST_HUES, seed, 15)), vestL);
   // Headgear must SPREAD across a squad, not be drawn independently per bot —
   // four bots that all rolled a dome helmet are four identical silhouettes at
   // 40m. Bot seeds step by 17, so folding a high bit of the seed into the draw
@@ -442,10 +514,10 @@ function specFor(seed: number): CharSpec {
   const headgear = ((seed >>> 3) + Math.floor(g * 4)) % 4;
   return {
     skin,
-    hair: toneAt(pick(HAIR_HUES, seed, 13), 0.048 + draw(seed, 37) * 0.042),
+    hair: toneAt(pick(HAIR_HUES, seed, 13), 0.165 + draw(seed, 37) * 0.050),
     jacket,
     cuff: shade(jacket, 0.62),
-    pants: toneAt(pick(civilian ? CIVIL_PANT_HUES : PANT_HUES, seed, 14), pantsL, 0.24),
+    pants: toneAt(dirtied(pick(civilian ? CIVIL_PANT_HUES : PANT_HUES, seed, 14)), pantsL, 0.24),
     vest,
     vestLite: shade(vest, 1.30),
     boot,
@@ -453,15 +525,16 @@ function specFor(seed: number): CharSpec {
     // and a 0.20 receiver, so both hands merged into the weapon and every arm
     // visibly ended in a blunt stump at the wrist. A hand has to be its own
     // value or the finger geometry that exists is invisible.
-    glove: toneAt(pick(BOOT_HUES, seed, 16), 0.148 + draw(seed, 39) * 0.030),
+    glove: toneAt(pick(BOOT_HUES, seed, 16), 0.250 + draw(seed, 39) * 0.030),
     helmet: toneAt(pick(HELMET_HUES, seed, 17), helmetL),
-    pack: toneAt(pick(PACK_HUES, seed, 18), packL),
-    webbing: toneAt(0x55523f, 0.095),
+    pack: toneAt(dirtied(pick(PACK_HUES, seed, 18)), packL),
+    webbing: toneAt(0x55523f, 0.205),
     headgear,
     hasVest: draw(seed, 21) < 0.76,
     hasPack: draw(seed, 22) < 0.52,
     rolled: draw(seed, 23) < 0.38,
     civilian,
+    inverted,
     // Silhouette variance. Five mannequins of one mass read as one asset
     // repeated; the reference squad differs in height, shoulder and girth
     // before it differs in kit.
@@ -471,7 +544,7 @@ function specFor(seed: number): CharSpec {
     target: {
       SKIN: skinL, JACKET: jacketL, PANTS: pantsL, VEST: vestL,
       BOOT: bootL, HELMET: helmetL, PACK: packL,
-      METAL: 0.20, GUNWOOD: 0.16, POLY: 0.075, WEBBING: 0.095,
+      METAL: 0.46, GUNWOOD: 0.17, POLY: 0.205, WEBBING: 0.205,
     },
   };
 }
@@ -680,6 +753,10 @@ export function buildCharacter(seed: number): CharacterRig {
     color: sp.pants,
     surf: SURF_CLOTH,
     capTop: false,
+    // FLAT bottom cap: the default round one hung a 6.6cm dome between the
+    // thighs that read as a pale padded "nappy" bulb at 8m. The thigh lofts
+    // already bury the opening.
+    capRound: false,
     blend: HIPS_BLEND,
     colorAt: (r) => (r >= 2 ? sp.jacket : null),
     slot: SLOT.PANTS,
@@ -912,30 +989,50 @@ export function buildCharacter(seed: number): CharacterRig {
     // the shell, a brow band and a Y chinstrap with a jaw-side buckle.
     const heavy = sp.headgear === 3;
     const R = heavy ? 0.121 : 0.114;
-    const yc = 1.704;
+    // Overnight char c2: an ELLIPSOIDAL shell (vertical semi-axis 0.098 about
+    // y 1.730), so the crown stays ~2.8cm over the skull top (1.800) instead of
+    // the sphere about 1.704 whose rim sat at 1.658 - below the 1.672 eye line,
+    // which buried the face on every helmeted bot. The rim height is driven by
+    // azimuth: at the brow in front (1.700, just over the 1.694 brow ring),
+    // 3.5cm lower over the ears and 5.5cm lower at the nape - the PASGT line.
+    const yc = 1.730;
+    const VS = 0.098;
     const dome: LoftRing[] = [];
-    for (const th of [84, 68, 50, 32, 15]) {
+    // th 4 closes on a near-tangent ring with a FLAT fan: the round cap's pole
+    // stood 1.8cm proud of a 15-degree ring and read as a teat on the crown.
+    for (const th of [84, 68, 50, 32, 15, 4]) {
       const t = (th * Math.PI) / 180;
-      dome.push({ y: yc + R * Math.cos(t) * 0.98, rx: R * Math.sin(t), rz: R * Math.sin(t) * 1.04, cz: -0.006 });
+      dome.push({ y: yc + VS * Math.cos(t), rx: R * Math.sin(t), rz: R * Math.sin(t) * 1.04, cz: -0.006 });
     }
-    // Rim lip below the equator: outer flare, then a step back under it. That
-    // step is the whole difference between a helmet and a bowler hat.
-    dome.unshift({ y: yc - 0.030, rx: R * 1.05, rz: R * 1.08, cz: -0.006 });
-    dome.unshift({ y: yc - 0.046, rx: R * 0.99, rz: R * 1.02, cz: -0.006 });
+    // Rim lip: outer flare, then a step back under it. That step is the whole
+    // difference between a helmet and a bowler hat. Flares cut from 1.05/1.08
+    // to 1.03/1.05 (with the ear cup) - 4.6cm of standoff read as a pith helmet.
+    dome.unshift({ y: 1.712, rx: R * 1.03, rz: R * 1.05, cz: -0.006 });
+    dome.unshift({ y: 1.700, rx: R * 0.99, rz: R * 1.02, cz: -0.006 });
+    const rimDrop = (ang: number): number => {
+      const sn = Math.sin(ang), cs = Math.cos(ang);
+      const back = Math.max(0, -cs);
+      return -0.035 * sn * sn - 0.055 * back * back;
+    };
     b.loft(BI.head, dome, {
       sides: 12,
       color: sp.helmet,
       surf: SURF_HELMET,
       capBot: false,
+      capRound: false,
       slot: SLOT.HELMET,
-      radMod: (r, ang) => (r <= 2 && Math.abs(Math.sin(ang)) > 0.72 ? 1.11 : 1), // ear cups
-      offMod: (r, ang) => (r <= 2 && Math.cos(ang) < -0.45 ? [0, 0, -0.020] : null), // rear sweep
+      radMod: (r, ang) => (r <= 2 && Math.abs(Math.sin(ang)) > 0.72 ? 1.04 : 1), // ear cups
+      offMod: (r, ang) => {
+        const dy = r <= 1 ? rimDrop(ang) : 0;
+        const dz = r <= 2 && Math.cos(ang) < -0.45 ? -0.014 : 0; // rear sweep
+        return dy !== 0 || dz !== 0 ? [0, dy, dz] : null;
+      },
     });
-    brimY = yc - 0.046;
-    // Brow band, seated FLUSH against the shell. Standing it proud gave it its
-    // own hard cast shadow and a visible gap, which is what made the helmet
-    // read as two stacked objects.
-    b.box(BI.head, 0, 1.674, 0.100, 0.124, 0.026, 0.020, {
+    brimY = 1.700;
+    // Brow band, seated FLUSH on the front rim (it used to cover y 1.661-1.687,
+    // directly over the eyes). Standing it proud gave it its own hard cast
+    // shadow and a visible gap, which made the helmet read as two objects.
+    b.box(BI.head, 0, 1.714, 0.104, 0.124, 0.024, 0.020, {
       color: shade(sp.helmet, 0.72), surf: SURF_HELMET, rot: [0.14, 0, 0], slot: SLOT.HELMET,
     });
     // Y chinstrap, closed into a chin cup rather than two bars ending mid-cheek.
@@ -962,10 +1059,11 @@ export function buildCharacter(seed: number): CharacterRig {
       slot: SLOT.WEBBING,
     });
     if (heavy) {
-      b.box(BI.head, 0, 1.752, 0.092, 0.050, 0.032, 0.040, {
+      // NVG shroud and side rail moved OUT onto the c2 shell (both sat inside it).
+      b.box(BI.head, 0, 1.752, 0.118, 0.050, 0.032, 0.026, {
         color: POLY, surf: SURF_POLY, slot: SLOT.POLY,
       });
-      b.box(BI.head, 0.104, 1.700, -0.028, 0.020, 0.052, 0.062, {
+      b.box(BI.head, 0.128, 1.712, -0.028, 0.016, 0.044, 0.062, {
         color: shade(sp.helmet, 0.82), surf: SURF_HELMET, taper: 0.8, slot: SLOT.HELMET,
       });
     }
@@ -990,36 +1088,52 @@ export function buildCharacter(seed: number): CharacterRig {
       ],
       slot: SLOT.JACKET,
     });
-    // Shoulder seam / sleeve break.
+    // Shoulder seam / sleeve break. Overnight c2: >= 5mm clear of the sleeve
+    // (it stood 4-5mm off at different skin weights and z-fought in motion),
+    // and it takes the sleeve's own chest blend at its height.
     b.loft(uarm, scaleRings([
-      { y: 1.348, rx: 0.073, rz: 0.071, cx: side * 0.212 },
-      { y: 1.368, rx: 0.074, rz: 0.072, cx: side * 0.212 },
+      { y: 1.348, rx: 0.075, rz: 0.073, cx: side * 0.212 },
+      { y: 1.368, rx: 0.077, rz: 0.075, cx: side * 0.212 },
     ], k), {
       sides: 12, color: shade(sp.jacket, 0.82), surf: SURF_CLOTH,
-      capTop: false, capBot: false, slot: SLOT.JACKET,
+      capRound: false, slot: SLOT.JACKET, // flat ends close the standoff gap
+      blend: [null, [BI.chest, 0.06]],
     });
 
-    b.loft(farm, scaleRings(forearmRings(side), k), {
+    // Overnight c2: rings 0-1 sit INSIDE the sleeve's last two rings (they
+    // shared the same 32mm at equal radius with different skin weights and
+    // z-fought at every elbow), and the wrist ring is a glove cuff closed with
+    // a FLAT cap: a round cap turned any wrist the hand did not cover into a
+    // bare flesh sausage.
+    const cuffLite = shade(sp.glove, 1.34);
+    const fr = forearmRings(side).map((rg, i) => (i <= 1 ? { ...rg, rx: rg.rx * 0.88, rz: rg.rz * 0.88 } : rg));
+    fr.push(wristRing(side, fr[fr.length - 1]));
+    b.loft(farm, scaleRings(fr, k), {
       sides: 12,
       color: sp.jacket,
       surf: SURF_CLOTH,
-      blend: [[uarm, 0.68], [uarm, 0.28], null, null, null, null],
+      capRound: false,
+      blend: [[uarm, 0.68], [uarm, 0.28], null, null, null, null, null],
       colorAt: (r) => {
+        if (r >= 5) return cuffLite;
         if (!sp.rolled) return r >= 3 ? sp.cuff : null;
         // Exposed forearm sits BELOW the uniform in value: a bright bare arm
         // next to a dark weapon reads as the highest-value element on the model.
         return r >= 2 ? shade(sp.skin, 0.82) : null;
       },
-      surfAt: (r) => (sp.rolled && r >= 2 ? SURF_SKIN : null),
+      surfAt: (r) => (r >= 5 ? SURF_GLOVE : sp.rolled && r >= 2 ? SURF_SKIN : null),
       slot: SLOT.JACKET,
     });
     if (sp.rolled) {
+      // A real 6-10mm standoff, skinned like the forearm at its own height,
+      // so elbow flexion can no longer drive the two surfaces through each other.
       b.loft(farm, scaleRings([
-        { y: 1.088, rx: 0.058, rz: 0.057, cx: side * 0.219 },
-        { y: 1.134, rx: 0.057, rz: 0.056, cx: side * 0.218 },
+        { y: 1.088, rx: 0.063, rz: 0.062, cx: side * 0.219 },
+        { y: 1.134, rx: 0.064, rz: 0.063, cx: side * 0.218 },
       ], k), {
         sides: 12, color: sp.cuff, surf: SURF_CLOTH,
-        capTop: false, capBot: false, slot: SLOT.JACKET,
+        capRound: false, slot: SLOT.JACKET, // flat ends close the standoff gap
+        blend: [[uarm, 0.11], [uarm, 0.255]],
       });
     }
     // Only the ELBOW keeps a filler. The shoulder blob is gone: the sleeve now
@@ -1035,7 +1149,7 @@ export function buildCharacter(seed: number): CharacterRig {
   const hand = (xf: THREE.Matrix4, bone: number, parts: Array<[number, number, number, number, number, number, [number, number, number] | undefined, THREE.Color]>): void => {
     for (const [cx, cy, cz, sx, sy, sz, rot, col] of parts) {
       b.box(bone, cx, cy, cz, sx, sy, sz, {
-        color: col, surf: SURF_LEATHER, rot, xf, taper: 0.94, slot: SLOT.GLOVE,
+        color: col, surf: SURF_GLOVE, rot, xf, taper: 0.94, slot: SLOT.GLOVE,
       });
     }
   };
@@ -1169,11 +1283,12 @@ export function buildCharacter(seed: number): CharacterRig {
   let vestHem = 0;
   const frontZ = 0.128 * k;
   if (sp.hasVest) {
+    // Plates are padded: a 1.4cm chamfer gives every edge a highlight line.
     b.box(BI.chest, 0, 1.312, frontZ + 0.026, 0.252 * sk, 0.302, 0.052, {
-      color: sp.vest, surf: SURF_WEBBING, taper: 0.96, slot: SLOT.VEST,
+      color: sp.vest, surf: SURF_WEBBING, taper: 0.96, slot: SLOT.VEST, bevel: 0.014,
     });
     b.box(BI.chest, 0, 1.316, -frontZ - 0.024, 0.258 * sk, 0.312, 0.048, {
-      color: sp.vest, surf: SURF_WEBBING, taper: 0.96, slot: SLOT.VEST,
+      color: sp.vest, surf: SURF_WEBBING, taper: 0.96, slot: SLOT.VEST, bevel: 0.014,
     });
     // Cummerbund wrapping the waist, standing proud of the jacket.
     b.loft(BI.spine, scaleRings([
@@ -1194,7 +1309,7 @@ export function buildCharacter(seed: number): CharacterRig {
     // highlight instead of reading as a flat quad glued to the plate.
     for (const px of [-0.088, 0, 0.088]) {
       b.box(BI.chest, px * sk, 1.244, frontZ + 0.070, 0.080, 0.118, 0.058, {
-        color: sp.vestLite, surf: SURF_WEBBING, taper: 0.92, slot: SLOT.VEST,
+        color: sp.vestLite, surf: SURF_WEBBING, taper: 0.92, slot: SLOT.VEST, bevel: 0.009,
       });
       b.box(BI.chest, px * sk, 1.300, frontZ + 0.074, 0.084, 0.022, 0.062, {
         color: shade(sp.vest, 0.78), surf: SURF_WEBBING, taper: 0.94, slot: SLOT.VEST,
@@ -1203,7 +1318,7 @@ export function buildCharacter(seed: number): CharacterRig {
     // Utility + admin pouches higher up.
     for (const s of [1, -1]) {
       b.box(BI.chest, s * 0.108 * sk, 1.368, frontZ + 0.060, 0.070, 0.088, 0.046, {
-        color: shade(sp.vest, 0.72), surf: SURF_WEBBING, taper: 0.9, slot: SLOT.VEST,
+        color: shade(sp.vest, 0.72), surf: SURF_WEBBING, taper: 0.9, slot: SLOT.VEST, bevel: 0.008,
       });
     }
     b.box(BI.chest, 0, 1.382, frontZ + 0.056, 0.104, 0.070, 0.040, {
@@ -1224,7 +1339,7 @@ export function buildCharacter(seed: number): CharacterRig {
     }
     // Rear utility pouch — a real volume so the back is not a slab.
     b.box(BI.chest, -0.070 * sk, 1.238, -frontZ - 0.070, 0.092, 0.104, 0.052, {
-      color: sp.vestLite, surf: SURF_WEBBING, taper: 0.9, slot: SLOT.VEST,
+      color: sp.vestLite, surf: SURF_WEBBING, taper: 0.9, slot: SLOT.VEST, bevel: 0.010,
     });
     vestHem = 1.146;
   }
@@ -1242,16 +1357,32 @@ export function buildCharacter(seed: number): CharacterRig {
     // hung off the spine at an angle with a visible air gap and read as a slab
     // of luggage strapped to a mannequin. Lofting it also lets the top and
     // bottom taper into the body instead of terminating on a hard edge.
+    // xint c2 (review-1, two majors): the pack was 100% chest-bound while the
+    // lower back under it carries 0-0.48 chest weight, so the chest's walk
+    // pitch swung the bottom off the lumbar ("jetpack", ground showing
+    // between shirt and pack). Each ring now takes the torso's own chest/spine
+    // split at its height (TORSO_BLEND, interpolated): the bottom follows the
+    // lumbar, the lid rides the chest. Wider (rx 0.128 -> 0.150) and the hem
+    // extends to the belt, closer to a PUBG Lv2/Lv3 pack. Depth and the front
+    // face are unchanged, so it still sits flush on the back.
+    // The lower rings keep the old rear profile but bring their FRONT face onto
+    // the lumbar (torso back -0.098..-0.109 k below the vest), closing the air
+    // wedge the old bottom ring left behind the small of the back.
+    const lowRing = (y: number, rx: number, front: number, rear: number): { y: number; rx: number; rz: number; cz: number } =>
+      ({ y, rx: rx * sk, rz: (front - rear) * 0.5, cz: (front + rear) * 0.5 });
+    const lum = (y: number): number => -(y < 1.16 ? 0.100 : 0.109) * k + 0.002;
     b.loft(BI.chest, [
-      { y: 1.096, rx: 0.088 * sk, rz: 0.048, cz: bz + 0.030 },
-      { y: 1.150, rx: 0.114 * sk, rz: 0.068, cz: bz + 0.008 },
-      { y: 1.240, rx: 0.126 * sk, rz: 0.080, cz: bz },
-      { y: 1.340, rx: 0.128 * sk, rz: 0.082, cz: bz },
-      { y: 1.430, rx: 0.118 * sk, rz: 0.072, cz: bz + 0.004 },
-      { y: 1.492, rx: 0.094 * sk, rz: 0.052, cz: bz + 0.020 },
+      lowRing(1.050, 0.100, lum(1.050), bz - 0.000),
+      lowRing(1.100, 0.128, lum(1.100), bz - 0.022),
+      lowRing(1.170, 0.142, lum(1.170) * 0.55 + (back + 0.010) * 0.45, bz - 0.068),
+      { y: 1.250, rx: 0.148 * sk, rz: 0.080, cz: bz },
+      { y: 1.340, rx: 0.150 * sk, rz: 0.082, cz: bz },
+      { y: 1.430, rx: 0.138 * sk, rz: 0.072, cz: bz + 0.004 },
+      { y: 1.492, rx: 0.108 * sk, rz: 0.052, cz: bz + 0.020 },
     ], {
       sides: 12, color: sp.pack, surf: SURF_PACK, slot: SLOT.PACK,
-      colorAt: (r) => (r >= 4 ? shade(sp.pack, 0.86) : null),
+      colorAt: (r) => (r >= 5 ? shade(sp.pack, 0.86) : null),
+      blend: [[BI.spine, 1.0], [BI.spine, 0.98], [BI.spine, 0.80], [BI.spine, 0.49], [BI.spine, 0.15], null, null],
     });
     // Inset filler that FOLLOWS the torso curve, closing the wedge between the
     // pack's rear face and the rounded back.
@@ -1262,18 +1393,21 @@ export function buildCharacter(seed: number): CharacterRig {
     ], {
       sides: 10, color: shade(sp.pack, 0.68), surf: SURF_PACK,
       capTop: false, capBot: false, slot: SLOT.PACK,
+      blend: [[BI.spine, 0.84], [BI.spine, 0.28], null],
     });
     // Lid flap and bottom roll, both sitting proud so the pack has silhouette
     // steps rather than one continuous rectangle.
-    b.box(BI.chest, 0, 1.470, bz - 0.010, 0.226 * sk, 0.056, 0.146, {
-      color: shade(sp.pack, 0.80), surf: SURF_PACK, taper: 0.86, slot: SLOT.PACK,
+    b.box(BI.chest, 0, 1.470, bz - 0.010, 0.250 * sk, 0.056, 0.146, {
+      color: shade(sp.pack, 0.80), surf: SURF_PACK, taper: 0.86, slot: SLOT.PACK, bevel: 0.016,
     });
-    b.box(BI.chest, 0, 1.126, bz - 0.004, 0.210 * sk, 0.062, 0.128, {
-      color: shade(sp.pack, 0.68), surf: SURF_PACK, taper: 0.94, slot: SLOT.PACK,
+    b.box(BI.chest, 0, 1.105, bz + 0.012, 0.240 * sk, 0.062, 0.128, {
+      color: shade(sp.pack, 0.68), surf: SURF_PACK, taper: 0.94, slot: SLOT.PACK, bevel: 0.018,
+      blend: [BI.spine, 0.98],
     });
     for (const cy of [1.222, 1.372]) {
-      b.box(BI.chest, 0, cy, bz - 0.074, 0.244 * sk, 0.026, 0.020, {
+      b.box(BI.chest, 0, cy, bz - 0.074, 0.288 * sk, 0.026, 0.020, {
         color: sp.webbing, surf: SURF_WEBBING, slot: SLOT.WEBBING,
+        blend: cy < 1.3 ? [BI.spine, 0.59] : null,
       });
     }
     for (const s of [1, -1]) {
@@ -1353,7 +1487,37 @@ export function buildCharacter(seed: number): CharacterRig {
   if (brimY > 0) shelves.push({ y: brimY, r: 0.18, depth: 0.12, s: 0.56 });
   else shelves.push({ y: 1.694, r: 0.15, depth: 0.08, s: 0.30 });
 
+  // Compression folds (overnight c1). Every limb hangs straight down in the
+  // bind pose, so a fold band is a Gaussian in bind y around the joint it
+  // belongs to; the shader turns the mask into 8.5cm creases and darkens the
+  // troughs. Garment slots only: skin, gear and the weapon never fold.
+  const kneeY = BIND.shinL.y;
+  const elbowY = BIND.farmL.y;
+  const armpitY = BIND.uarmL.y - 0.05;
+  const gs = (y: number, c: number, sd: number): number => Math.exp(-((y - c) * (y - c)) / (2 * sd * sd));
+  const legBones = new Set([BI.thighL, BI.thighR, BI.shinL, BI.shinR, BI.pelvis]);
+  const armBones = new Set([BI.uarmL, BI.uarmR, BI.farmL, BI.farmR]);
+  const foldAt = (_x: number, y: number, _z: number, slot: number, bone: number): number => {
+    if (slot === SLOT.PANTS && legBones.has(bone)) {
+      return gs(y, kneeY + 0.01, 0.085)
+        + 0.55 * gs(y, PELVIS_Y - 0.12, 0.05) // crotch / hip crease
+        + 0.85 * gs(y, 0.305, 0.045) // trousers bloused over the boot
+        + 0.40 * gs(y, 0.985, 0.035); // waistband
+    }
+    if (slot === SLOT.JACKET && armBones.has(bone)) {
+      return gs(y, elbowY, 0.075)
+        + 0.50 * gs(y, armpitY, 0.05)
+        + 0.60 * gs(y, elbowY - 0.25, 0.04); // cuff bunching at the wrist
+    }
+    if (slot === SLOT.JACKET) {
+      return 0.75 * gs(y, 1.075, 0.05) // drape bunching above the belt
+        + (vestHem > 0 ? 0.45 * gs(y, vestHem - 0.03, 0.035) : 0);
+    }
+    return 0;
+  };
+
   bakeShading(geo, occluders, shelves, seed & 0xffff, {
+    foldAt,
     fabric: 0.10,
     grunge: 0.11,
     // A dust TINT (a multiplier hue), not a colour to lerp toward. Cycle 2
@@ -1367,6 +1531,7 @@ export function buildCharacter(seed: number): CharacterRig {
   });
   geo.userData.slotLuma = slotLuma(geo);
   geo.userData.slotTarget = sp.target;
+  geo.userData.ladderInverted = sp.inverted;
   geo.userData.clothSigma = slotVariance(geo, [SLOT.JACKET, SLOT.PANTS]);
 
   // Generous, pose-independent bounds: the skinned silhouette (and the corpse
@@ -1386,6 +1551,11 @@ export function buildCharacter(seed: number): CharacterRig {
   }
 
   const mesh = new THREE.SkinnedMesh(geo, material());
+  // SkinnedMesh.boundingSphere starts null, and Frustum.intersectsObject then
+  // calls computeBoundingSphere(), which CPU-skins every vertex once (a 10-40ms
+  // frame at match start) and freezes the bounds to whatever pose was current.
+  // Hand it the generous bind sphere instead so the culling is pose-independent.
+  mesh.boundingSphere = geo.boundingSphere.clone();
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   mesh.scale.setScalar(sp.scale);
@@ -1439,6 +1609,39 @@ function samplePos(s: Sample, out: THREE.Vector3): THREE.Vector3 {
   const def = BONE_DEFS[s[0]];
   const bind = BIND[def.name];
   return out.set(s[1] - bind.x, s[2] - bind.y, s[3] - bind.z).applyMatrix4(_fk[s[0]]);
+}
+
+// Centre of the rendered head mass in bind-world space: the HEAD loft runs
+// chin 1.580 -> crown 1.800 (eye line 1.672, helmet crown ~1.828), so the
+// headshot sphere centres at 1.68 (char-m1).
+const HEAD_SAMPLE: Sample = [BI.head, 0, 1.68, 0.01];
+
+/**
+ * Posed head centre in ROOT space, with the per-bot scale, crouch, lean and
+ * death roll all applied. The headshot volume is a fixed sphere at foot+1.56
+ * while the rendered head sits anywhere from ~1.30 (crouched) to ~1.78 (tall
+ * seeds), so hit tests that do not follow the pose score phantom headshots and
+ * phantom misses. The sim lane owns the physics side: pass `out` through
+ * rig.root.localToWorld() and move the head sphere there each pose.
+ */
+/**
+ * Wrist-to-palm weld gap (metres, bind space) for both hands: the authored
+ * palm centre pushed through its hold transform, against the end of the
+ * forearm loft's axis. Hands are rigid on farmL/farmR, so this is pose-
+ * independent; char-preview gates on it (overnight char c2).
+ */
+export function holdWeldReport(): { support: number; grip: number } {
+  const endOf = (side: number): THREE.Vector3 => {
+    const fr = forearmRings(side);
+    const w = wristRing(side, fr[fr.length - 1]);
+    return new THREE.Vector3(w.cx ?? 0, w.y, w.cz ?? 0);
+  };
+  return { support: PALM_L.distanceTo(endOf(1)), grip: PALM_R.distanceTo(endOf(-1)) };
+}
+
+export function headCentre(rig: CharacterRig, out: THREE.Vector3): THREE.Vector3 {
+  fkBones(rig);
+  return samplePos(HEAD_SAMPLE, out);
 }
 
 function minSampleY(samples: readonly Sample[]): number {
@@ -1516,6 +1719,14 @@ export interface PoseOpts {
   dead: number;
   /** Optional: aim yaw RELATIVE to body facing. Splits across chest and head. */
   aimYaw?: number;
+  /**
+   * Optional WORLD-space unit normal of the terrain triangle under the bot.
+   * When given, the contact patch is tilted onto it: a flat disc on a 10-degree
+   * slope sits ~5cm off the surface at each edge and depth-tests into a
+   * half-moon. Omitted = flat (the old behaviour). The caller owns the terrain
+   * query (the sim lane's Bot.pose); nothing here reads the world.
+   */
+  groundNormal?: THREE.Vector3;
 }
 
 /**
@@ -1538,6 +1749,7 @@ export function poseCharacter(rig: CharacterRig, opts: PoseOpts): void {
 
   m.position.set(0, 0, 0);
   m.quaternion.identity();
+  tiltContact(rig, opts.groundNormal);
 
   if (dead > 0) {
     poseDead(rig, dead);
@@ -1625,43 +1837,43 @@ export function poseCharacter(rig: CharacterRig, opts: PoseOpts): void {
   // BLADE is part of the pose, not a one-off used to solve the hold: the hands
   // and the rifle were authored through the bladed skeleton, so it has to be
   // re-applied every frame or both hands leave the weapon.
-  b.chest.rotation.set(0.02 + 0.06 * s + 0.22 * lowReady + 0.10 * cr - pitch * 0.42, chestYaw + BLADE, 0);
+  // xint c2 (review-1 major): chest low-ready 0.22 -> 0.08 and arm carry
+  // 0.30 -> 0.18. The three pitch terms stacked to >1 rad of muzzle drop
+  // (rifle pointed at the dirt 2 m ahead, a hunched tool-carry); the walk now
+  // sits near 0.5 rad total, PUBG's stock-in-shoulder patrol carry.
+  b.chest.rotation.set(0.02 + 0.06 * s + 0.08 * lowReady + 0.10 * cr - pitch * 0.42, chestYaw + BLADE, 0);
   // The head counter-yaws MOST of the blade back out, so the figure looks where
   // it is aiming while the shoulders stay squared to the weapon — and the
   // residual leans the cheek toward the stock instead of holding the skull bolt
   // upright above the receiver.
   b.head.rotation.set(
-    -pitch * 0.40 - 0.10 * s - 0.16 * lowReady + 0.04 * cr + 0.10,
+    -pitch * 0.40 - 0.10 * s - 0.02 * lowReady + 0.04 * cr + 0.10,
     headYaw - BLADE * 0.82,
     BLADE * 0.34
   );
 
   const bob = Math.sin(w) * 0.050 * s;
-  const carry = 0.30 * lowReady;
-  // Arm counter-swing above a jog. Cycle 3 locked BOTH arms to the hold pose at
-  // every speed with a +/-0.05 rad bob, so a sprinting bot was a rigid rifle
-  // block over a leg cycle — and at 8-40m arm swing is the single strongest cue
-  // that a silhouette is running. Past ~0.62 the support hand comes off the
-  // handguard into a real counter-swing while the weapon stays in the firing
-  // hand, muzzle down. It lerps back as speed drops, so nothing snaps.
+  // Overnight char c2: a sprint keeps BOTH hands on the rifle. Cycle 3's
+  // counter-swing dropped the support hand past s 0.62 and dangled the AKM
+  // one-handed, muzzle down, like a briefcase - the first thing a veteran
+  // clocks on a running bot. The run cue is now a shared shoulder pump on both
+  // arms over a lowered carry; both arms take the SAME offsets, which is what
+  // keeps the support palm on the handguard (the same rule carry/bob obey).
   const sprint = clamp((s - 0.62) / 0.30, 0, 1) * (1 - cr);
-  const swingArm = Math.sin(w) * 0.52 * sprint;
+  const carry = 0.18 * lowReady + 0.26 * sprint;
+  const pump = Math.sin(w) * 0.08 * sprint;
   b.uarmL.rotation.set(
-    HOLD.uarmL.x + carry + bob * 0.9 + (1.05 - HOLD.uarmL.x - carry) * sprint * 0.55 - swingArm,
-    HOLD.uarmL.y * (1 - sprint),
-    HOLD.uarmL.z + bob * 0.35 - HOLD.uarmL.z * sprint * 0.55
+    HOLD.uarmL.x + carry + bob * 0.9 + pump,
+    HOLD.uarmL.y,
+    HOLD.uarmL.z + bob * 0.35
   );
-  b.farmL.rotation.set(
-    HOLD.farmL.x - bob * 0.4 + (0.85 - HOLD.farmL.x) * sprint * 0.6,
-    HOLD.farmL.y * (1 - sprint * 0.5),
-    HOLD.farmL.z * (1 - sprint * 0.5)
-  );
+  b.farmL.rotation.set(HOLD.farmL.x - bob * 0.4, HOLD.farmL.y, HOLD.farmL.z);
   b.uarmR.rotation.set(
-    HOLD.uarmR.x + carry + bob * 0.9 + 0.34 * sprint + swingArm * 0.34,
+    HOLD.uarmR.x + carry + bob * 0.9 + pump,
     HOLD.uarmR.y,
     HOLD.uarmR.z - bob * 0.35
   );
-  b.farmR.rotation.set(HOLD.farmR.x - bob * 0.4 - 0.24 * sprint, HOLD.farmR.y, HOLD.farmR.z);
+  b.farmR.rotation.set(HOLD.farmR.x - bob * 0.4, HOLD.farmR.y, HOLD.farmR.z);
 
   // --- ground contact solve ---------------------------------------------------
   fkBones(rig);
@@ -1676,6 +1888,20 @@ export function poseCharacter(rig: CharacterRig, opts: PoseOpts): void {
 // ---------------------------------------------------------------------------
 // Contact patch placement
 // ---------------------------------------------------------------------------
+
+const _tiltQ = new THREE.Quaternion();
+const _tiltN = new THREE.Vector3();
+/** Tilts the contact patch onto a world-space ground normal (or levels it). */
+function tiltContact(rig: CharacterRig, n: THREE.Vector3 | undefined): void {
+  const c = rig.contact;
+  if (!n) {
+    c.quaternion.identity();
+    return;
+  }
+  _tiltQ.copy(rig.root.quaternion).invert();
+  _tiltN.copy(n).applyQuaternion(_tiltQ).normalize();
+  c.quaternion.setFromUnitVectors(UP, _tiltN);
+}
 
 /**
  * Fits the contact-occlusion patch to whatever is actually touching the deck.
@@ -1939,9 +2165,14 @@ export function auditValueLadder(
         });
       }
     }
+    // The light rung is the jacket, or the trousers on an inverted-ladder seed
+    // (dark top over light trousers). METAL is a conductor since c2: its base
+    // colour is F0, not albedo, so it is not on the diffuse ladder.
+    const L = geo.userData.ladderInverted ? 'PANTS' : 'JACKET';
     const order: Array<[string, string]> = [
-      ['BOOT', 'PANTS'], ['VEST', 'PANTS'], ['METAL', 'JACKET'],
-      ['GUNWOOD', 'JACKET'], ['PANTS', 'JACKET'], ['PACK', 'JACKET'],
+      ['BOOT', 'PANTS'], ['VEST', 'PANTS'],
+      ['GUNWOOD', L], ['PACK', L], ['SKIN', L], ['HELMET', L],
+      geo.userData.ladderInverted ? ['JACKET', 'PANTS'] : ['PANTS', 'JACKET'],
     ];
     for (const [dark, light] of order) {
       if (got[dark] === undefined || got[light] === undefined) continue;

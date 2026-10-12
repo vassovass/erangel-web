@@ -7,3 +7,5 @@ review/reference/
 review/blind/
 review/verdicts/
 *.log
+review/.gpulock/
+review/.gpuqueue/

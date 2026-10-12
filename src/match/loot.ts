@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { hash2 } from '../gen/noise';
-import type { Heightfield } from '../gen/terraingen';
+import { terrainSurfaceY, type Heightfield } from '../gen/terraingen';
 
 // Ground loot: colour-coded crates, one InstancedMesh per type (3 draw calls).
 // Deterministic spawns along roads and the village plateau until the building
@@ -28,7 +28,9 @@ export class LootField {
   readonly items: LootItem[] = [];
   private meshes = new Map<LootType, THREE.InstancedMesh>();
   private dummy = new THREE.Object3D();
-  private time = 0;
+  /** Render-frame counter: the glow pulse runs on it, not wall clock, so
+   *  review captures are byte-reproducible (CLAUDE.md). */
+  private frame = 0;
 
   constructor(hf: Heightfield, interiorSpots: THREE.Vector3[] = []) {
     // Interior spots get first claim — buildings are where loot belongs.
@@ -66,7 +68,9 @@ export class LootField {
           const z = (hash2(salt, 23) - 0.5) * 1000;
           if (!hf.walkable(x, z)) continue;
           if (hf.roadDistance(x, z) > 60) continue;
-          pos = new THREE.Vector3(x, hf.height(x, z) + SIZE[type][1] / 2 + 0.02, z);
+          // On the RENDERED ground plane (CLAUDE.md): road-side spots sit where
+          // the road-carve blend makes the mesh and the curve differ most.
+          pos = new THREE.Vector3(x, terrainSurfaceY(hf, x, z) + SIZE[type][1] / 2, z);
         }
         this.items.push({ type, pos, taken: false, index: placed });
         this.dummy.position.copy(pos);
@@ -107,11 +111,11 @@ export class LootField {
   }
 
   /** Gentle bob/pulse so items catch the eye. */
-  update(dt: number): void {
-    this.time += dt;
+  update(_dt: number): void {
+    const t = ++this.frame / 60;
     for (const [, mesh] of this.meshes) {
       const m = mesh.material as THREE.MeshStandardMaterial;
-      m.emissiveIntensity = 0.18 + Math.sin(this.time * 2.4) * 0.08;
+      m.emissiveIntensity = 0.18 + Math.sin(t * 2.4) * 0.08;
     }
   }
 }

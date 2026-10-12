@@ -390,7 +390,12 @@ export class Weapon implements System {
       _dir.addScaledVector(_right, Math.cos(ang) * rad).addScaledVector(_up, Math.sin(ang) * rad).normalize();
     }
 
-    _origin.copy(this.camera.position).addScaledVector(_dir, 0.4);
+    // The round starts AT THE EYE (review wpn-m2). The old 0.4 m lead put the
+    // origin inside a wall whenever the capsule (which keeps walls ~0.36 m off
+    // the eye axis) or a lean brought one closer, and rayVsAabb ignores a box
+    // the ray starts inside, so those rounds passed through walls. The
+    // shooter's own head and body are already skipped by ownerCapsuleId.
+    _origin.copy(this.camera.position);
     // Signature is fixed at five arguments on purpose: match.ts wraps
     // ballistics.fire to log who fired, and a sixth argument would be dropped
     // by that wrapper. Per-weapon behaviour goes in the four values it does

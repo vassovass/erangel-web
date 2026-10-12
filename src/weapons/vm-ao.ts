@@ -118,7 +118,7 @@ function rasterise(grid: Grid, geo: THREE.BufferGeometry): void {
  *
  * @param strength 0..1 — how dark a fully enclosed vertex goes (0.45 = 55% cut).
  */
-export function bakeVertexAO(geos: THREE.BufferGeometry[], strength = 0.45): void {
+export function bakeVertexAO(geos: THREE.BufferGeometry[], strength = 0.45, keyDir?: THREE.Vector3): void {
   const min = new THREE.Vector3(Infinity, Infinity, Infinity);
   const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
   for (const g of geos) {
@@ -174,8 +174,83 @@ export function bakeVertexAO(geos: THREE.BufferGeometry[], strength = 0.45): voi
         }
       }
       const ao = 1 - (occ / wTotal) * strength;
-      col.setXYZ(v, col.getX(v) * ao, col.getY(v) * ao, col.getZ(v) * ao);
+      // AO goes into its OWN channel (g); r carries tint x edge wear and b the
+      // plain tint (vm-geometry). The surface patch (materials.ts) applies g to
+      // the diffuse AND to the indirect specular and the rig key, which is where
+      // a dark metal's visible energy actually is.
+      col.setY(v, col.getY(v) * ao);
     }
     col.needsUpdate = true;
+  }
+
+  if (keyDir) bakeKeyShadow(grid, geos, keyDir);
+}
+
+/** Five rays in a ~25-degree cone around the key: the centre plus four at 12. */
+const KEY_SPREAD = 0.21;
+const KEY_STEPS = [0.006, 0.011, 0.017, 0.024, 0.032, 0.042, 0.054, 0.068];
+const _kl = new THREE.Vector3();
+const _ka = new THREE.Vector3();
+const _kb = new THREE.Vector3();
+
+/**
+ * KEY-LIGHT SELF-SHADOW (review 1). The rig receives no shadow map, so the
+ * camera-parented key lit the palm under the thumb and the palm heel under the
+ * wood as if nothing were between them and the light: the glove spanned 14
+ * luma. This marches 5 rays toward the rig-space key direction through the
+ * same voxel grid as the AO and stores the visible fraction as a 4th colour
+ * channel (vertexAlphas -> vColor.a), which materials.ts multiplies into the
+ * key term. Boot-time only; zero runtime cost beyond one varying.
+ */
+function bakeKeyShadow(grid: Grid, geos: THREE.BufferGeometry[], keyDir: THREE.Vector3): void {
+  _kl.copy(keyDir).normalize();
+  _ka.set(0, 1, 0);
+  if (Math.abs(_kl.y) > 0.9) _ka.set(1, 0, 0);
+  _kb.crossVectors(_kl, _ka).normalize();
+  _ka.crossVectors(_kb, _kl).normalize();
+  const rays: THREE.Vector3[] = [
+    _kl.clone(),
+    _kl.clone().addScaledVector(_ka, KEY_SPREAD).normalize(),
+    _kl.clone().addScaledVector(_ka, -KEY_SPREAD).normalize(),
+    _kl.clone().addScaledVector(_kb, KEY_SPREAD).normalize(),
+    _kl.clone().addScaledVector(_kb, -KEY_SPREAD).normalize(),
+  ];
+  for (const g of geos) {
+    const pos = g.getAttribute('position') as THREE.BufferAttribute;
+    const nor = g.getAttribute('normal') as THREE.BufferAttribute;
+    const col = g.getAttribute('color') as THREE.BufferAttribute | undefined;
+    if (!col || col.itemSize !== 3) continue;
+    const out = new Float32Array(pos.count * 4);
+    for (let v = 0; v < pos.count; v++) {
+      out[v * 4] = col.getX(v);
+      out[v * 4 + 1] = col.getY(v);
+      out[v * 4 + 2] = col.getZ(v);
+      let vis = 1;
+      _p0.fromBufferAttribute(pos, v);
+      _n.fromBufferAttribute(nor, v);
+      if (_n.lengthSq() > 1e-8 && _n.normalize().dot(_kl) > -0.1) {
+        let open = 0;
+        for (const r of rays) {
+          let blocked = false;
+          for (const d of KEY_STEPS) {
+            if (
+              grid.solid(
+                _p0.x + _n.x * LIFT + r.x * d,
+                _p0.y + _n.y * LIFT + r.y * d,
+                _p0.z + _n.z * LIFT + r.z * d
+              )
+            ) {
+              blocked = true;
+              break;
+            }
+          }
+          if (!blocked) open++;
+        }
+        // Soft floor: the key is an area light 40 cm away, not a point.
+        vis = 0.22 + 0.78 * (open / rays.length);
+      }
+      out[v * 4 + 3] = vis;
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(out, 4));
   }
 }

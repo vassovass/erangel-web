@@ -1,0 +1,431 @@
+{
+ "summary": "Gauntlet 4 (2026-10-13 overnight pass): 3 fresh blind critics judge 8 unlabeled pairs of integration-A ultra frames (review/shots/overnight/final-a) against real PUBG stills; same protocol as gauntlet 3 plus a stillVisible check of the gauntlet 3 weaknesses. Pairs: review/blind/gauntlet4 (key kept outside the critics folder).",
+ "agentCount": 3,
+ "panel": [
+  {
+   "lens": "art-director",
+   "picks": [
+    {
+     "pair": "terrain-vista",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's camo UAZ has chipped paint, muddy tyres, a readable plate and an explosion over dense, individually lit dry grass; A's hill is covered in dithered card-cluster trees whose bright white trunks stay just as lit in shade, sitting on smeared splat noise."
+    },
+    {
+     "pair": "village-street",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A has ivy-grown barracks, burnt car hulks, chain-link fence and a backlit sunset sky whose shadow crosses the yard; B is a low-res smeared dirt and grass texture with sparse identical tufts and a smooth-dome haystack next to a flat stucco box."
+    },
+    {
+     "pair": "fields-low",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A's resort has modelled terracotta tile, arched colonnades, carved sandstone and palms under a dust storm; B is an empty field where a dark blade carpet switches abruptly to repeated orange tufts, under trees made of flat paddle cards."
+    },
+    {
+     "pair": "forest-edge",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B has a bamboo forest, a flower field, a kneeling soldier in a textured leather jacket and muzzle sparks; A is almost a copy of the fields-low challenger (same cloud layout, same grass hand-over), and its 'forest' is a thin row of flat-card trees on the skyline."
+    },
+    {
+     "pair": "weapon-hip",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A's rifle has machined rails, a red-dot with dial numerals and ejected brass over a textured boardwalk; B's AKM is a dark faceted blockout held by olive sleeve tubes and mitten gloves, over ground smeared into directional streaks."
+    },
+    {
+     "pair": "weapon-ads",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's AKM shows worn wood, stamped steel and a ribbed magazine in gloved hands with fabric folds; A's ADS view is an untextured, chamfered black block with a large olive blob for a hand, over a blurred and streaked road."
+    },
+    {
+     "pair": "bots-mid",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's soldier wears a weathered leather coat with real folds, a scuffed decal helmet and a strapped pack over lava-lit rock; A's bots are smooth pale-blue mannequins with blank faces, holding toy-scale rifles on an empty road."
+    },
+    {
+     "pair": "house-close",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's pickup has rust, dents and crisp contact shadows, with debris hanging in the air from the blast; A's house is a flat mottled-stucco box with brick-reveal patches that look painted on, a stack of plank crates and beehive haystacks on uniform yellow-green noise grass."
+    }
+   ],
+   "aaaCall": "no",
+   "strongest": "Large-scale light and atmosphere. terrain-vista's haze falls off convincingly to the sea horizon. village-street's road and power lines read as one plausibly lit place. In house-close the shaded front wall measures about 0.54 of the lit gable (117 vs 216 in red), close to a real clear-sky shade ratio.",
+   "weakest": "The two surfaces a player looks at most are the worst in the frame. The first-person weapon is an untextured chamfered blockout held by olive sleeve tubes and mitten gloves, and in ADS the hand is one olive blob. The ground underfoot (foregrounds of weapon-hip, weapon-ads and bots-mid) is a low-res texture smeared into directional streaks that reads as a rendering fault, not as dirt.",
+   "overallVerdict": "The challenger lost all 8 pairs decisively, and in no pair could it pass for the shipped title: the tells (card trees, smeared ground, blockout gun, mannequin bots) are readable at thumbnail size. Grounding has genuinely moved since the last panel. Buildings and bots now cast measurable shadows: the bots-mid road shadow measures 40 vs 108 lit. There is also a dark contact line where walls and haystacks meet the ground (64 vs 123), but the frames still read as a mid-2000s mod rather than a 2020s shipped game. Composition alone would sink every challenger frame in a marketing lineup: each one is a static, horizon-centred, empty midday view with no hero, no action and no light drama. Two of them (fields-low and forest-edge) are near-identical, down to the same cloud layout, which shows the world has little variety. Fix the ground texture and the first-person weapon and hands first, then tree canopy volume and cloth, before running another gauntlet.",
+   "stillVisible": [
+    {
+     "weakness": "(1) No cast shadows from architecture onto the ground",
+     "status": "improved",
+     "evidence": "bots-mid has a hard-edged building shadow across the foreground road (luminance 40 vs 108 lit), and each bot casts a long shadow. In house-close the ground in front of the house is darker than open ground (107 vs 150), and the crate throws a soft shadow (99 vs 139). village-street, weapon-hip and weapon-ads still show no readable shadow shape from a building, so most frames still look shadowless."
+    },
+    {
+     "weakness": "(2) No contact occlusion where walls, props and bots meet the ground",
+     "status": "improved",
+     "evidence": "house-close has a dark contact line at the wall base (64 vs 123 on the grass just below), haystack bases darkened (78 vs 128), and crate bottoms graded darker. Bots have foot shadows. But in weapon-ads the right-hand brick plinth meets bright grass with no darkening, and fence posts and grass tufts in village-street sit on the ground with no occlusion at all."
+    },
+    {
+     "weakness": "(3) Shaded faces read as albedo multiplied down instead of sky-lit shade",
+     "status": "still visible",
+     "evidence": "The value ratio is now plausible (house-close shade 117,98,84 vs lit 216,199,178), but shade turns warmer, not cooler: red-to-blue goes from 1.21 lit to 1.39 shade, and in village-street from 1.32 to 1.59. The shaded wall is also flat from top to bottom (about 117 at every height) with no sky-occlusion gradient, so it still reads as darkened albedo, not blue sky fill."
+    },
+    {
+     "weakness": "(4) Tree canopies read as flat cards with no root-line occlusion",
+     "status": "still visible",
+     "evidence": "In fields-low and forest-edge the canopies are paddle-shaped flat cards with dark planes sticking out of the silhouette. In terrain-vista the hillside canopies are dithered, stippled clusters. Trunks are uniformly bright white even in shade and meet the grass with no darkening at the root."
+    },
+    {
+     "weakness": "(5) Haystacks are smooth domes meeting the grass on a hard bright seam",
+     "status": "improved",
+     "evidence": "house-close now has tall beehive stacks with strand texture and a darkened base (78 vs 128 grass). In village-street and weapon-hip the stacks are still smooth hemispherical domes with a uniform repeating strand pattern. Their base is now a hard dark ring rather than a bright seam, but it is still a crisp horizontal line, not hay spreading into grass."
+    },
+    {
+     "weakness": "(6) House walls are flat albedo planes with painted-on windows",
+     "status": "improved",
+     "evidence": "Windows are now recessed geometry with frames, sills and brick lintels, and the door hoods cast shadows onto the wall (weapon-ads, weapon-hip). The walls themselves are still single flat planes of mottled noise stucco, with brick-reveal patches that read as decals, no plaster relief, no corner wear and a thin roof edge."
+    },
+    {
+     "weakness": "(7) First-person weapon is an untextured blockout and the hands read as a sausage or are missing",
+     "status": "still visible",
+     "evidence": "In weapon-ads the receiver and handguard are faceted, chamfered dark boxes with no wear, markings or edge highlights, and the support hand is one large olive blob. In weapon-hip there is faint wood grain on the handguard, but the arms are olive cylinders with fabric weave ending in dark mitten gloves."
+    },
+    {
+     "weakness": "(8) Bots read as flat-shaded mannequins with no cloth folds",
+     "status": "still visible",
+     "evidence": "In bots-mid the shirts are smooth pale-blue tubes and the jeans uniform, with no folds or creases, faces are blank and the silhouettes thin and stiff. Helmet, vest and backpack were added, but the bot on the left holds a toy-scale rifle out from the hip like a prop."
+    },
+    {
+     "weakness": "(9) Grass reads as a repeated card on a visible grid with a hard hand-over seam",
+     "status": "still visible",
+     "evidence": "In fields-low and forest-edge a horizontal band at roughly the same distance separates the dark, desaturated near-field blade carpet from bright orange clumps, and the clumps repeat in a regular dot pattern. In village-street and house-close the 'grass' is sparse identical tufts scattered on a smeared, flat yellow-green ground texture."
+    }
+   ]
+  },
+  {
+   "lens": "tech-artist",
+   "picks": [
+    {
+     "pair": "terrain-vista",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B has fully modelled vehicles with camo decals, readable plates and a per-blade grass sward that shadows itself; A's foreground canopies are flat leaf cards with dithered alpha edges, and the hillside is covered in rows of identical dark dash-shaped grass clumps."
+    },
+    {
+     "pair": "village-street",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A has ivy-covered facades, dense set dressing and long backlit sunset shadows; in B the whole lower half is a smeared, blotchy ground texture with a few sparse tufts, and the houses are plain boxes."
+    },
+    {
+     "pair": "fields-low",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A shows per-tile roof geometry, layered displaced rock cliffs and fully modelled palm fronds; B has a hard tonal band where dark near-field grass switches to lighter, uniform tufts, and its trees are flat dark leaf cards on stick trunks."
+    },
+    {
+     "pair": "forest-edge",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's kneeling character has leather-jacket folds, a strap-laden pack and a reflective car body; A is sky and grass with a strip of flat-card trees on the horizon and nothing in the midground."
+    },
+    {
+     "pair": "weapon-hip",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "A's rifle has a rail, a red-dot with numbered dial and ejected brass, plus a spark-laden explosion; B's AKM is held by black mitten gloves on a smooth sleeve cylinder, the muzzle flash is a soft round sprite, and the road in front of it is radially smeared."
+    },
+    {
+     "pair": "weapon-ads",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's AK has wood grain, stamped steel and a fingered glove on the grip; A's sight picture is a chunky bevelled block with no texture or wear, with an olive blob for a hand at lower left."
+    },
+    {
+     "pair": "bots-mid",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's soldier has a worn, stained leather coat with real folds, a scratched helmet decal and lava rock with displacement; A's bots are smooth pale-blue mannequins on a streaky smeared road."
+    },
+    {
+     "pair": "house-close",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "B's pickup carries rust, dents, decals and a strong sun-and-shadow split; A's house is one flat stucco plane with blotchy noise stains and painted brick patches beside an egg-smooth haystack."
+    }
+   ],
+   "aaaCall": "no",
+   "strongest": "The near-field dry grass sward in forest-edge and fields-low: dense, fine, colour-varied blades that hold up at 1080p. The terrain-vista sky gradient and aerial haze to the sea horizon is a close second.",
+   "weakest": "The first-person weapon and hands. The ADS frame is a centre-screen block of bevelled, untextured low-poly geometry. Both frames have black mitten gloves with no fingers on a smooth sleeve cylinder, and both sit over a radially smeared, streaky ground texture that runs through every low-angle frame (weapon-hip, weapon-ads, bots-mid, village-street).",
+   "overallVerdict": "I identified all eight pairs instantly and decisively. No challenger frame would pass as AAA or as a shipped PUBG frame. Real progress is visible: buildings now cast shadows onto the ground, wall bases and crates now get contact darkening, bots have attached shadows, and haystacks have straw texture. Even so, the frames still look like a competent indie prototype. The trees are flat leaf cards with dithered edges, house walls are flat noise-stained planes, and bots are smooth mannequins. The grass has a visible near-to-mid hand-over band, and the foreground ground texture is badly smeared at grazing angles. Shade sides measure warmer and browner than the lit sides instead of picking up a cool sky fill, so lighting still reads flat-key-plus-darken. Process flag: the blind is compromised by file metadata. Every reference file is dated Aug 4 at under 1.1 MB, and every challenger file is dated Oct 13 at 2.3 to 3.4 MB, so one directory listing gives the answer away. Re-save both sets with matched timestamps and encoding.",
+   "stillVisible": [
+    {
+     "weakness": "(1) no cast shadows from architecture onto the ground",
+     "status": "fixed",
+     "evidence": "In bots-mid, a large building shadow from the left-hand house falls across the foreground road. In house-close, the house's shadow cuts diagonally across the top of the big haystack and the grass in front of it. In terrain-vista, the shed casts a clear shadow to its lower right. Shadow edges carry visible stipple and dither noise."
+    },
+    {
+     "weakness": "(2) no contact occlusion where walls, props and bots meet the ground",
+     "status": "improved",
+     "evidence": "In house-close, the brick plinth has a dark contact band and the crate stack darkens toward its base. In bots-mid, each bot's cast shadow attaches at the boots. Gaps remain: the village-street house front and fence posts meet bright grass with no darkening, the weapon-ads barrels sit on unshaded ground on their lit side, and the house-close plinth band is full of dark dither speckle."
+    },
+    {
+     "weakness": "(3) shaded faces read as albedo multiplied down instead of sky-lit shade",
+     "status": "still visible",
+     "evidence": "Measured on house-close: the lit gable averages RGB 213,196,175 and the shaded front 117,98,84. The value ratio of about 0.53 is plausible, but the red-to-blue ratio climbs from 1.22 to 1.39, so shade goes browner, not bluer. The bots-mid long wall behaves the same way (90,74,64). It still reads as darkened albedo with no cool sky fill."
+    },
+    {
+     "weakness": "(4) tree canopies read as flat cards with no root-line occlusion",
+     "status": "still visible",
+     "evidence": "In fields-low and weapon-ads, canopies are large flat leaf planes with screen-door dithered edges, and individual paddle-shaped cards are readable against the sky. In forest-edge and fields-low, trunks meet the grass with no darkening at the root line. Only the terrain-vista trees show cast shadows on the ground."
+    },
+    {
+     "weakness": "(5) haystacks are smooth domes meeting the grass on a hard bright seam",
+     "status": "improved",
+     "evidence": "Haystacks now have vertical straw-strand texture and a top pole. The bright seam has been replaced by a near-black ring at the base, which in village-street reads as a rubber skirt sitting on a flat straw apron decal. The silhouettes are still perfectly smooth eggs and domes, with no loose clumps breaking the outline (house-close, village-street)."
+    },
+    {
+     "weakness": "(6) house walls are flat albedo planes with painted-on windows",
+     "status": "still visible",
+     "evidence": "The house-close facade is a single flat plane with camouflage-like blotch stains and painted exposed-brick patches, no relief at the corner silhouette, and a faint horizontal panel seam. Window sills and lintels now have some geometry (a small gain), but the bots-mid glass is a flat uniform blue panel with no reflection or interior, and the fields-low broken windows are dark crosses on a flat wall."
+    },
+    {
+     "weakness": "(7) first-person weapon is an untextured blockout and the hands read as a sausage or are missing",
+     "status": "improved",
+     "evidence": "In weapon-hip, the AKM shows wood handguard grain and blued-steel specular. The weapon-ads receiver is still chunky bevelled low-poly blocks with no wear, markings or texture detail. Hands are present but are olive sleeve cylinders ending in black mitten gloves with no readable fingers: the left hand on the handguard in hip, and the lower-left blob in ADS."
+    },
+    {
+     "weakness": "(8) bots read as flat-shaded mannequins with no cloth folds",
+     "status": "still visible",
+     "evidence": "The bots-mid bots wear smooth pale-blue shirts and jeans with uniform shading, no folds, wrinkles or wear, and simplified toy-like proportions. Their rifles are black silhouettes. The only gains are attached shadows and readable poses."
+    },
+    {
+     "weakness": "(9) grass reads as a repeated card on a visible grid with a hard hand-over seam",
+     "status": "still visible",
+     "evidence": "In forest-edge and fields-low, a hard tonal band about a third of the way up the frame marks where dark, dense near blades switch to lighter, identical repeated tufts. On the terrain-vista hillside, grass clumps appear as regular rows of identical dark dashes. In village-street and house-close, the near ground is a flat smeared texture with sparse identical tufts and stray thin straight blade lines."
+    }
+   ]
+  },
+  {
+   "lens": "pubg-veteran",
+   "picks": [
+    {
+     "pair": "terrain-vista",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "In A the canopies are posterised, dithered alpha blobs on white stick trunks, and the hillside grass is stacked horizontal stripe rows. B has fully modelled vehicles with camo decals and plates, gear-laden characters, a lit tracer and an explosion over per-blade wheat."
+    },
+    {
+     "pair": "village-street",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "In B the stucco houses carry the same grey blotch noise, the haystack sits on a hard black belt, and the foreground is sparse stick tufts on a smeared camo ground texture. A has dense modelled detail (ivy, rusted cars, railings, concrete barriers, a lattice tower) under a warm golden-hour sky."
+    },
+    {
+     "pair": "fields-low",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "B's tree line is clusters of posterised alpha cards, with edge-on cards showing as thin spear slivers on pale cylinder trunks. Its field switches from dark fine blades to evenly spaced bright clumps in a visible band. A has modelled palms, tiled roofs, stone stairs and rock shelves, all with proper occlusion."
+    },
+    {
+     "pair": "forest-edge",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A shows no forest edge at all, only a dry field. Its near dark blades hand over to rows of identical cotton-swab tufts, and the distant trees are flat card clumps. B has a kneeling character with fabric folds, a modelled car, a dense bamboo wall and per-flower geometry."
+    },
+    {
+     "pair": "weapon-hip",
+     "better": "A",
+     "realGame": "A",
+     "margin": "decisive",
+     "why": "B's viewmodel is a bevelled blued blockout gripped by a smooth olive-tube forearm with no wrist or cuff. Its muzzle flash is a soft orange disc, and the road under it smears into radial streaks. A has a detailed rifle with a red-dot sight, ejected brass, planked boardwalk and three readable enemies."
+    },
+    {
+     "pair": "weapon-ads",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's ADS view is a faceted dark lump with chevron ridges and a front-sight block, held by an untextured olive sleeve lump, over the same smeared dirt. B shows an AKM with wood grain, a stamped magazine and a red dot, and a character with folded fabric, straps and buckles."
+    },
+    {
+     "pair": "bots-mid",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A's bots are smooth-shaded light-blue mannequins with a cylinder backpack and a black rifle silhouette, and one stands hands-clasped with no visible weapon. B's character has a stained trench coat, a scuffed helmet, a slung rifle with a suppressor, and lava and rock set dressing."
+    },
+    {
+     "pair": "house-close",
+     "better": "B",
+     "realGame": "B",
+     "margin": "decisive",
+     "why": "A is a flat stucco box with noise-blotch grunge, two stacked plain-plank crates, and sparse stick grass on a camo ground. B has a modelled pickup with dents, rust and a plate, a character with quilted leather and camo, airborne debris, and brass dropping onto the sand."
+    }
+   ],
+   "aaaCall": "no",
+   "strongest": "Lighting and layout in the village frames. Cast shadows now exist: a long soft building shadow crosses the foreground road in bots-mid and each bot throws its own shadow. The shaded wall in house-close measures about 95 against 184 for the lit wall, roughly 0.52, and the shaded gables read blue-grey from sky light. With the power lines, fenced plots, brick-plinth stucco houses and haystacks, bots-mid at thumbnail size reads as an Erangel farm approach, and the bots are instantly readable against the dirt road.",
+   "weakest": "Vegetation and the near-field ground, which is where a veteran's eye lands first. Trees are posterised alpha-card clusters with edge-on slivers and pale stick trunks. Grass comes in three forms, all wrong: striped rows on the terrain-vista hill, uniform cotton-swab clumps behind a dark near band in the fields, and sparse stick tufts on a flat camo ground in the village. In both weapon frames the dirt under the gun smears into radial streaks. The first-person viewmodel comes a close second: a blocky receiver held by a sausage forearm.",
+   "overallVerdict": "0 of 8: every challenger frame is identified as the procedural one at a glance, and every margin is decisive. Assets give it away, not lighting: noise-blotched stucco planes, posterised card trees, grid or band grass, a blockout viewmodel with a tube forearm, and smooth light-blue mannequin bots. It also does not feel like Erangel at late afternoon: it is a saturated midday blue sky with neutral white sun, short shadows and smeared brush-stroke clouds, with no warm low sun or haze. Fights are readable, but mostly because flat light-blue figures stand out on brown dirt, which is a readability win bought with a toy look. The lighting pass is real progress; the next levers are vegetation, near-ground texture and the viewmodel. More shading work will not move this panel.",
+   "stillVisible": [
+    {
+     "weakness": "(1) no cast shadows from architecture onto the ground",
+     "status": "improved",
+     "evidence": "bots-mid: a long soft shadow from an off-frame building crosses the foreground road, and each bot casts a streak onto the dirt. house-close: the crate throws a shadow to its right (ground luminance about 98 against 144 in sunlit grass), and a darker strip runs in front of the shaded wall (about 94-109). village-street: the awning shadows the wall. These shadows are soft and low-contrast against the high-contrast blotchy ground albedo, so they barely read. No house throws a readable ground shadow in village-street or the weapon frames."
+    },
+    {
+     "weakness": "(2) no contact occlusion where walls, props and bots meet the ground",
+     "status": "improved",
+     "evidence": "house-close: a dark line runs along the base of the brick plinth, and the crate faces darken toward the ground. Bot boots have small dark contacts, and haystacks have a dark base. The barn wall and green house in bots-mid still meet the grass on a clean bright line, and the barrels in weapon-ads sit on almost nothing. The haystack base darkening reads as a hard painted black belt, not soft occlusion."
+    },
+    {
+     "weakness": "(3) shaded faces read as albedo multiplied down instead of sky-lit shade",
+     "status": "improved",
+     "evidence": "The camera-facing wall in house-close sits at about 0.52 of the lit wall (95 against 184), and the shaded barn gable in bots-mid and the far gable in village-street read blue-grey from sky light. The shade is still one flat value: no darkening under the eaves and no warm ground bounce at the wall base."
+    },
+    {
+     "weakness": "(4) tree canopies read as flat cards with no root-line occlusion",
+     "status": "still visible",
+     "evidence": "In the fields-low tree line, canopies are posterised, dithered alpha-card clumps, and several cards seen edge-on show as long spear slivers. Pale grey cylinder trunks go straight into the grass with no root flare or darkening, and the same holds in forest-edge and terrain-vista."
+    },
+    {
+     "weakness": "(5) haystacks are smooth domes meeting the grass on a hard bright seam",
+     "status": "improved",
+     "evidence": "The bright seam is gone. The house-close stacks have straw-strand texture, a beehive taper and a centre pole. The village-street and weapon-hip stacks are still smooth lathe domes, now ending in a hard black horizontal belt on a flat skirt disc, with one stray straw stick floating on the side."
+    },
+    {
+     "weakness": "(6) house walls are flat albedo planes with painted-on windows",
+     "status": "still visible",
+     "evidence": "Every wall is a flat plane carrying the same low-frequency grey blotch noise plus decal-like brick-reveal patches, with no trims, gutters or downpipes. Windows have improved: they gained frames, mullions, red-brick lintels and sills (house-close, weapon-ads). The panes are still flat dark fills with no reflection, interior or reveal depth."
+    },
+    {
+     "weakness": "(7) first-person weapon is an untextured blockout and the hands read as a sausage or are missing",
+     "status": "still visible",
+     "evidence": "Partly improved: the receiver now has a faint blued-metal texture, the handguard reads as wood, and gloved fingers wrap it in weapon-hip. The silhouette is still a bevelled blockout; the ADS view is a faceted lump with chevron ridges. The forearm is a smooth olive tube with no wrist, cuff or cloth folds, which is the sausage, and in weapon-ads the support arm is an unreadable olive lump."
+    },
+    {
+     "weakness": "(8) bots read as flat-shaded mannequins with no cloth folds",
+     "status": "still visible",
+     "evidence": "In bots-mid, the light-blue shirts and blue jeans are smooth gradients with no creases, pockets or straps beyond a belt and knee pads. The backpack is a plain cylinder, the rifle a black silhouette, and the faces are featureless. One bot stands hands-clasped at the chest with no rifle visible."
+    },
+    {
+     "weakness": "(9) grass reads as a repeated card on a visible grid with a hard hand-over seam",
+     "status": "still visible",
+     "evidence": "On the terrain-vista hillside the grass renders as stacked horizontal stripe rows, a clear grid. In forest-edge and fields-low the dark fine near blades hand over in a visible band to evenly spaced, identical bright cotton-swab clumps. Village-street and house-close have no sward at all, only sparse stick tufts over a smeared painted ground."
+    }
+   ]
+  }
+ ],
+ "result": {
+  "wins": 0,
+  "fooled": 0,
+  "total": 24,
+  "aaaYes": 0,
+  "panelSize": 3,
+  "perPair": {
+   "terrain-vista": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "village-street": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "fields-low": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "forest-edge": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "weapon-hip": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "weapon-ads": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "bots-mid": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   },
+   "house-close": {
+    "wins": 0,
+    "fooled": 0,
+    "votes": 3,
+    "margins": [
+     "decisive",
+     "decisive",
+     "decisive"
+    ]
+   }
+  }
+ }
+}

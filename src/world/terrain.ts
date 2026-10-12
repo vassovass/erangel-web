@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { Heightfield, MAP_SIZE } from '../gen/terraingen';
 import type { TextureFactory } from '../gen/texgen';
 import { TERRAIN_RECIPES } from '../materials/library';
-import { parseBootParams, quality } from '../core/settings';
+import { debugHooks, parseBootParams, quality } from '../core/settings';
 import {
   FOG_HEIGHT,
   hazeNearLinearFor,
@@ -49,6 +49,217 @@ const DETAIL_TILE = 3.0;   // metres per texture repeat, close-up
 const FINE_TILE = 0.34;
 const SEA_Y = 0.35;        // must match the water plane in water.ts
 const SEA_DEPTH_RANGE = 12.0;
+/** Opaque draw slot for the ground: after every other opaque, before the sky (1000). */
+const TERRAIN_RENDER_ORDER = 900;
+/**
+ * Debug switches (perf A/B via window.__TERRAIN__, or ?terrainlegacy for a
+ * capture with the per-pixel macro noise and the old draw slot).
+ */
+const terrainDebug = { macro: true, legacy: false };
+/** Resolution of the baked world-scale noise map (TERRAIN_CHEAP only): 0.59 m/texel. */
+const MACRO_SIZE = 2048;
+
+/**
+ * The terrain's value-noise stack. ONE source string, used by the ground shader
+ * and by the macro bake below, so a baked texel is the same arithmetic the
+ * per-pixel path runs on the same GPU.
+ */
+const TERRAIN_NOISE_GLSL = /* glsl */ `
+float th12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float tvn(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = th12(i);
+  float b = th12(i + vec2(1.0, 0.0));
+  float c = th12(i + vec2(0.0, 1.0));
+  float d = th12(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float tfbm(vec2 p) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { s += a * tvn(p); p *= 2.03; a *= 0.5; }
+  return s;
+}
+`;
+
+/**
+ * Coarse chunk topology, shared by every chunk (they all index the same
+ * (CHUNK_QUADS+1)^2 vertex grid). The chunk is cut into 2x2-quad cells:
+ *   - interior cells: two triangles over the four cell corners (every second
+ *     vertex), a quarter of the fine triangle count;
+ *   - border cells: a fan around the cell's centre vertex, with every edge that
+ *     lies ON the chunk border split at its midpoint, so the border ring keeps
+ *     every fine vertex. Interior-facing edges stay whole on both sides, so the
+ *     coarse chunk has no T-junction inside and none against any neighbour.
+ * Winding follows the fine mesh (+Y facing), checked per triangle.
+ * 62 x 62 x 2 + 248 x 5 + 4 x 6 = 8,952 triangles against 32,768.
+ */
+/**
+ * Largest |coarse - fine| height error (m) of one chunk's coarse index, from
+ * the fine position buffer. Both surfaces are piecewise linear and every coarse
+ * edge lies on a fine edge or diagonal, except the border fan's two spokes that
+ * cross a fine diagonal at its midpoint, so the exact maximum sits at the fine
+ * vertices the coarse index skips plus those two crossings (render-1 review).
+ */
+function coarseMaxError(pos: ArrayLike<number>): number {
+  const V = CHUNK_QUADS + 1;
+  const C = CHUNK_QUADS / 2;
+  const h = (i: number, j: number) => pos[(j * V + i) * 3 + 1];
+  let e = 0;
+  const err = (fine: number, coarse: number) => {
+    const d = Math.abs(fine - coarse);
+    if (d > e) e = d;
+  };
+  for (let cj = 0; cj < C; cj++) {
+    for (let ci = 0; ci < C; ci++) {
+      const i0 = ci * 2, j0 = cj * 2, i1 = i0 + 2, j1 = j0 + 2;
+      const border = ci === 0 || cj === 0 || ci === C - 1 || cj === C - 1;
+      // Edge midpoints of an edge the coarse index does not split.
+      if (!border || cj !== 0) err(h(i0 + 1, j0), (h(i0, j0) + h(i1, j0)) * 0.5);
+      if (!border || ci !== C - 1) err(h(i1, j0 + 1), (h(i1, j0) + h(i1, j1)) * 0.5);
+      if (!border || cj !== C - 1) err(h(i0 + 1, j1), (h(i0, j1) + h(i1, j1)) * 0.5);
+      if (!border || ci !== 0) err(h(i0, j0 + 1), (h(i0, j0) + h(i0, j1)) * 0.5);
+      if (!border) {
+        // Centre lies on the coarse diagonal (i1,j0)-(i0,j1).
+        err(h(i0 + 1, j0 + 1), (h(i1, j0) + h(i0, j1)) * 0.5);
+      } else {
+        // Fan: centre kept; spokes to (i0,j0) and (i1,j1) cross fine diagonals.
+        const c = h(i0 + 1, j0 + 1);
+        err((h(i0 + 1, j0) + h(i0, j0 + 1)) * 0.5, (c + h(i0, j0)) * 0.5);
+        err((h(i1, j0 + 1) + h(i0 + 1, j1)) * 0.5, (c + h(i1, j1)) * 0.5);
+      }
+    }
+  }
+  return e;
+}
+
+/**
+ * Screen-space bound for the chunk LOD: a chunk switches to coarse only past
+ * LOD_ERR_K * its max coarse error, so the error stays under ~2 px at ADS on a
+ * 1080p display (vertical FOV 45.9 at ADS, ~4 px/m at 315 m). The 12 low-error
+ * chunks (max 0.34-0.61 m) keep roughly the quality.terrainLod switch; the NW
+ * hill chunks (2.4-5.2 m) stay fine at any distance on a 1200 m island.
+ */
+const LOD_ERR_K = 640;
+
+function buildCoarseIndex(): Uint32Array {
+  const V = CHUNK_QUADS + 1;
+  const C = CHUNK_QUADS / 2;
+  const out: number[] = [];
+  const id = (i: number, j: number) => j * V + i;
+  const tri = (a: [number, number], b: [number, number], c: [number, number]) => {
+    // Same facing as the fine (a, c, b) pattern: the y of (b - a) x (c - a)
+    // in grid space (x = i, z = j) is positive for it, so keep that sign.
+    const y = (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1]);
+    if (y > 0) out.push(id(a[0], a[1]), id(b[0], b[1]), id(c[0], c[1]));
+    else out.push(id(a[0], a[1]), id(c[0], c[1]), id(b[0], b[1]));
+  };
+  for (let cj = 0; cj < C; cj++) {
+    for (let ci = 0; ci < C; ci++) {
+      const i0 = ci * 2, j0 = cj * 2, i1 = i0 + 2, j1 = j0 + 2;
+      const border = ci === 0 || cj === 0 || ci === C - 1 || cj === C - 1;
+      if (!border) {
+        tri([i0, j0], [i0, j1], [i1, j0]);
+        tri([i1, j0], [i0, j1], [i1, j1]);
+        continue;
+      }
+      const ctr: [number, number] = [i0 + 1, j0 + 1];
+      const edges: [[number, number], [number, number], boolean][] = [
+        [[i0, j0], [i1, j0], cj === 0],
+        [[i1, j0], [i1, j1], ci === C - 1],
+        [[i1, j1], [i0, j1], cj === C - 1],
+        [[i0, j1], [i0, j0], ci === 0],
+      ];
+      for (const [e0, e1, split] of edges) {
+        if (split) {
+          const m: [number, number] = [(e0[0] + e1[0]) / 2, (e0[1] + e1[1]) / 2];
+          tri(ctr, e0, m);
+          tri(ctr, m, e1);
+        } else {
+          tri(ctr, e0, e1);
+        }
+      }
+    }
+  }
+  return new Uint32Array(out);
+}
+
+/**
+ * MACRO BAKE (medium/low, TERRAIN_CHEAP; measured -2.0 / -2.4 / -3.1 ms GPU at
+ * medium, fields-low / village-street / terrain-vista, 3 alternating reps).
+ * About twenty value-noise taps ran per ground pixel before this: the macro
+ * luminance pair alone is two 4-octave fbm, evaluated on every ground pixel to
+ * the horizon although its shortest period is 2.7 m and the rest are 9-320 m.
+ * They are world-space functions of XZ only, so they are evaluated ONCE here,
+ * on the GPU, with the same GLSL (TERRAIN_NOISE_GLSL), at 0.59 m/texel, and the
+ * ground reads one texel instead.
+ *   r  macro luminance (0.90 + 0.20 macro) * (0.95 + 0.10 macroMid), as
+ *      (v - 0.85) / 0.31
+ *   g  macro hue drift  macroB * 0.7 + macroC * 0.3
+ *   b  dryness field    tvn(xz * 0.105 + (37.4, 11.9))
+ *   a  grass roughness drift tvn(xz * 0.031)
+ * Deterministic: pure functions of world position, no seed, no clock.
+ */
+function bakeMacro(renderer: THREE.WebGLRenderer): THREE.Texture {
+  const rt = new THREE.WebGLRenderTarget(MACRO_SIZE, MACRO_SIZE, {
+    type: THREE.UnsignedByteType,
+    depthBuffer: false,
+    stencilBuffer: false,
+    generateMipmaps: true,
+    minFilter: THREE.LinearMipmapLinearFilter,
+    magFilter: THREE.LinearFilter,
+    wrapS: THREE.ClampToEdgeWrapping,
+    wrapT: THREE.ClampToEdgeWrapping,
+  });
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uMapSize: { value: MAP_SIZE } },
+    vertexShader: /* glsl */ `
+varying vec2 vUv;
+void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+    fragmentShader: /* glsl */ `
+uniform float uMapSize;
+varying vec2 vUv;
+${TERRAIN_NOISE_GLSL}
+void main() {
+  // Texel centre -> world XZ, the inverse of the ground's suv mapping.
+  vec2 xz = (vUv - 0.5) * uMapSize;
+  float macro = tfbm(xz * 0.0115);
+  float macroMid = tfbm(xz * 0.045);
+  float macroB = tvn(xz * 0.0031);
+  vec2 rot = vec2(xz.x * 0.799 - xz.y * 0.602, xz.x * 0.602 + xz.y * 0.799);
+  float macroC = tvn(rot * 0.0111);
+  float lum = (0.90 + 0.20 * macro) * (0.95 + 0.10 * macroMid);
+  gl_FragColor = vec4(
+    (lum - 0.85) / 0.31,
+    macroB * 0.7 + macroC * 0.3,
+    tvn(xz * 0.105 + vec2(37.4, 11.9)),
+    tvn(xz * 0.031));
+}`,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+  quad.frustumCulled = false;
+  const scene = new THREE.Scene();
+  scene.add(quad);
+  const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const prev = renderer.getRenderTarget();
+  const prevAuto = renderer.autoClear;
+  renderer.autoClear = false;
+  renderer.setRenderTarget(rt);
+  renderer.render(scene, cam);
+  renderer.setRenderTarget(prev);
+  renderer.autoClear = prevAuto;
+  mat.dispose();
+  quad.geometry.dispose();
+  rt.texture.anisotropy = 1;
+  return rt.texture;
+}
 
 /**
  * Published so the water shader can read the same baked control maps instead of
@@ -102,12 +313,60 @@ function smooth01(v: number, a: number, b: number): number {
 
 export class Terrain {
   readonly group = new THREE.Group();
+  /** Chunk LOD pairs (quality.terrainLod > 0), see updateLod(). */
+  private lods: {
+    fine: THREE.Mesh; coarse: THREE.Mesh; box: THREE.Box3; coarseOn: boolean;
+    /** Max |coarse - fine| height (m); the chunk's switch distance is max(lodDist, LOD_ERR_K * err). */
+    err: number;
+  }[] = [];
+  private lodDist = 0;
+
+  /**
+   * CHUNK LOD (play presets; measured -0.5 / -0.4 / -0.6 ms GPU at medium,
+   * fields-low / village-street / terrain-vista, 5 alternating reps, every pair
+   * positive). A chunk whose nearest point is more than
+   * quality.terrainLod metres from the camera draws its coarse index: every
+   * second vertex inside, the full-resolution border ring kept (see
+   * buildCoarseIndex), so a coarse chunk meets any neighbour on identical
+   * vertices and no crack can open. 15 m of hysteresis so a chunk does not flip
+   * back and forth across the threshold. Call once per frame before render.
+   * Per chunk the threshold is raised to LOD_ERR_K * its measured coarse error,
+   * so terrainSurfaceY (the fine plane every lane seats on) matches the drawn
+   * ground to ~2 screen px at ADS wherever a chunk is coarse.
+   */
+  updateLod(camPos: THREE.Vector3): void {
+    if (this.lodDist <= 0) return;
+    for (const l of this.lods) {
+      const d = l.box.distanceToPoint(camPos);
+      const sw = Math.max(this.lodDist, LOD_ERR_K * l.err);
+      if (!l.coarseOn && d > sw + 15) l.coarseOn = true;
+      else if (l.coarseOn && d < sw) l.coarseOn = false;
+      l.fine.visible = !l.coarseOn;
+      l.coarse.visible = l.coarseOn;
+    }
+  }
+
+  /** Perf-pass hook: change the LOD distance in-page (0 = every chunk fine). */
+  setLodDistance(d: number): void {
+    this.lodDist = d;
+    if (d <= 0) {
+      for (const l of this.lods) {
+        l.coarseOn = false;
+        l.fine.visible = true;
+        l.coarse.visible = false;
+      }
+    }
+  }
   readonly material: THREE.MeshStandardMaterial;
   private splatTex: THREE.DataTexture;
   private fieldTex: THREE.DataTexture;
   private occTex: THREE.DataTexture;
 
   constructor(private hf: Heightfield, factory: TextureFactory) {
+    if (debugHooks && new URLSearchParams(location.search).has('terrainlegacy')) {
+      terrainDebug.legacy = true;
+      terrainDebug.macro = false;
+    }
     const maps = this.buildMaps();
     this.splatTex = maps.splat;
     this.fieldTex = maps.field;
@@ -121,9 +380,31 @@ export class Terrain {
   async build(onProgress?: (done: number, total: number) => void): Promise<void> {
     const total = CHUNKS * CHUNKS;
     let done = 0;
+    // Read the dial here, not at module scope (presets apply after module init).
+    const lod = terrainDebug.legacy ? 0 : quality.terrainLod;
+    this.lodDist = lod;
+    const coarseIndex = lod > 0 ? new THREE.BufferAttribute(buildCoarseIndex(), 1) : null;
     for (let cz = 0; cz < CHUNKS; cz++) {
       for (let cx = 0; cx < CHUNKS; cx++) {
-        this.group.add(this.buildChunk(cx, cz));
+        const fine = this.buildChunk(cx, cz);
+        this.group.add(fine);
+        if (coarseIndex) {
+          // Same vertex buffers (uploaded once), about a quarter of the triangles.
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', fine.geometry.getAttribute('position'));
+          geo.setAttribute('normal', fine.geometry.getAttribute('normal'));
+          geo.setIndex(coarseIndex);
+          geo.boundingSphere = fine.geometry.boundingSphere!.clone();
+          const coarse = new THREE.Mesh(geo, this.material);
+          coarse.receiveShadow = fine.receiveShadow;
+          coarse.castShadow = false;
+          coarse.renderOrder = fine.renderOrder;
+          coarse.visible = false;
+          this.group.add(coarse);
+          fine.geometry.computeBoundingBox();
+          const err = coarseMaxError(fine.geometry.getAttribute('position').array);
+          this.lods.push({ fine, coarse, box: fine.geometry.boundingBox!.clone(), coarseOn: false, err });
+        }
         done++;
         onProgress?.(done, total);
         await new Promise((r) => requestAnimationFrame(r));
@@ -185,6 +466,18 @@ export class Terrain {
     // map is left to props, where its texel density now actually pays.
     mesh.castShadow = false;
     mesh.frustumCulled = true;
+    // LAST among the opaques (the sky dome at 1000 still follows it). three
+    // sorts the opaque list by material id before depth, and this material is
+    // created first, so the ground used to be fully shaded under every grass
+    // blade, tree and wall drawn over it afterwards. Drawn after them, early-z
+    // rejects every covered ground pixel: measured -1.7 / -0.9 / -4.3 ms GPU at
+    // fields-low / village-street / terrain-vista (medium, one boot, mean of 3
+    // alternating reps, review/bench/render-fix-levers-medium.json).
+    // Image is unchanged: the other opaques are depth-tested geometry whose
+    // result does not depend on order; the viewmodel is in the opaque list too
+    // but draws first (renderOrder -1e6) inside its own depthRange band; the
+    // ground decals and the sea are in the transparent list.
+    mesh.renderOrder = terrainDebug.legacy ? 0 : TERRAIN_RENDER_ORDER;
     return mesh;
   }
 
@@ -454,6 +747,8 @@ export class Terrain {
   }
 
   private buildMaterial(factory: TextureFactory): THREE.MeshStandardMaterial {
+    // Read the dial here, not at module scope (presets apply after module init).
+    const macroTex = quality.terrainCheap ? bakeMacro(factory.webglRenderer) : null;
     const [grass, dirt, rock, road] = TERRAIN_RECIPES.map((r) => factory.bake(r));
     const tod = parseBootParams().timeOfDay;
     const hazeNear = hazeNearLinearFor(tod);
@@ -508,6 +803,9 @@ export class Terrain {
       // binding has to be live. A null samplerCube binds three's 1x1 empty cube
       // for the frames before the bake, which is harmless in a static capture.
       shader.uniforms.uSkyCube = skyCubeUniform;
+      // Bound on every preset; only the TERRAIN_CHEAP program declares it, so
+      // the full-quality path allocates no extra texture unit.
+      shader.uniforms.uMacro = { value: macroTex };
 
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -523,6 +821,9 @@ vWNormal = normalize(mat3(modelMatrix) * objectNormal);`
 
       if (quality.terrainCheap) {
         shader.fragmentShader = '#define TERRAIN_CHEAP 1\n' + shader.fragmentShader;
+      }
+      if (macroTex && terrainDebug.macro) {
+        shader.fragmentShader = '#define TERRAIN_MACRO 1\n' + shader.fragmentShader;
       }
       shader.fragmentShader = shader.fragmentShader
         .replace(
@@ -543,6 +844,10 @@ uniform vec3 uSkyIrr;
 uniform vec3 uGndIrr;
 uniform float uFogHeight;
 uniform samplerCube uSkyCube;
+#ifdef TERRAIN_MACRO
+uniform sampler2D uMacro;
+vec4 gMac;      // baked world-scale noise, see bakeMacro()
+#endif
 
 // Shared across chunk replacements: the run maps -> lights -> roughness ->
 // normal -> fog, so the control-texture fetches happen once in map_fragment
@@ -562,29 +867,10 @@ float gCrack;   // world-scale dried-mud crazing weight (albedo only)
 float gRockD;   // near-field rock mid-band detail weight
 float gRotC;    // per-parcel rotation for the second stochastic fetch
 float gRotS;
+vec2 gFineUv;   // near-field grain UV, shared by the albedo and normal fine bands
 vec3 gGeoN;
 
-float th12(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-float tvn(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float a = th12(i);
-  float b = th12(i + vec2(1.0, 0.0));
-  float c = th12(i + vec2(0.0, 1.0));
-  float d = th12(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-float tfbm(vec2 p) {
-  float s = 0.0, a = 0.5;
-  for (int i = 0; i < 4; i++) { s += a * tvn(p); p *= 2.03; a *= 0.5; }
-  return s;
-}
-
+${TERRAIN_NOISE_GLSL}
 // --- anti-tiling ------------------------------------------------------------
 // Two fetches: one pushed around by a slow offset field, one rotated 34 degrees
 // and rescaled, cross-faded by an independent low-frequency mask. Both UV
@@ -600,8 +886,14 @@ float stochMix(vec2 uv, float rnd) {
 // channel), not a fixed 34 degrees. With one shared angle every parcel's second
 // fetch lands on the same orientation and the anti-tiling pair beats into one
 // visible period across the whole plain.
+// The offset term is kept SMALL against the 0.61 scale (pre-smear review):
+// its gradient is up to 0.085 * 2.6 * 1.5 = 0.33 per uv unit, and at the old
+// x2.1 it reached 0.70, larger than the rotated base, so this fetch's UV
+// Jacobian went near-singular over whole patches and half of every blended
+// texel was stretched into streaks. At x0.5 the warp adds at most 0.17 against
+// 0.61 (typical stretch ~1.2:1) while still shifting B by up to 1.3 tiles.
 vec2 stochUvB(vec2 uv, vec2 o) {
-  return vec2(uv.x * gRotC - uv.y * gRotS, uv.x * gRotS + uv.y * gRotC) * 0.61 + o.yx * 2.1 + 17.3;
+  return vec2(uv.x * gRotC - uv.y * gRotS, uv.x * gRotS + uv.y * gRotC) * 0.61 + o.yx * 0.5 + 17.3;
 }
 // PERF: the anti-tiling pair costs TWO texture fetches plus three noise
 // evaluations per category, and the splat runs up to four categories for both
@@ -681,6 +973,13 @@ vec3 parcelTint(float t) {
   vec4 s = texture2D(uSplat, suv);
   gFld = texture2D(uField, suv);
   vec4 occT = texture2D(uOcc, suv);
+#ifdef TERRAIN_MACRO
+  // World-scale noise baked once at boot (bakeMacro): r = macro luminance,
+  // g = macro hue drift, b = dryness field, a = grass roughness drift. The
+  // same GLSL evaluated at 0.59 m/texel; every one of these fields is 9 m+ in
+  // period except macroMid's top octave (2.7 m, 0.6% of albedo).
+  gMac = texture2D(uMacro, suv);
+#endif
   // r is sea depth; grass is whatever dirt and rock leave behind.
   vec3 raw = vec3(clamp(1.0 - s.g - s.b, 0.0, 1.0), s.g, s.b);
   gRoadT = s.a;
@@ -713,9 +1012,15 @@ vec3 parcelTint(float t) {
 
   // Ragged road edge + slow width variation: two noise scales perturbing the
   // threshold on the tent profile, so the verge crumbles instead of ruling a line.
-  float ragged = (tfbm(vWPos.xz * 0.55) - 0.5) * 0.14 + (tvn(vWPos.xz * 0.085) - 0.5) * 0.09;
-  float edgeT = 0.655 + (tvn(vWPos.xz * 0.016) - 0.5) * 0.10;
-  gRoadW = smoothstep(edgeT - 0.05, edgeT + 0.08, gRoadT + ragged);
+  // PERF, exact: gRoadW is zero unless gRoadT + ragged clears edgeT - 0.05
+  // (never below 0.555) and |ragged| < 0.107, so under a tent value of 0.44 the
+  // six noise taps cannot change the result, and most of the island is not road.
+  gRoadW = 0.0;
+  if (gRoadT > 0.44) {
+    float ragged = (tfbm(vWPos.xz * 0.55) - 0.5) * 0.14 + (tvn(vWPos.xz * 0.085) - 0.5) * 0.09;
+    float edgeT = 0.655 + (tvn(vWPos.xz * 0.016) - 0.5) * 0.10;
+    gRoadW = smoothstep(edgeT - 0.05, edgeT + 0.08, gRoadT + ragged);
+  }
 
   vec2 duv = vWPos.xz / ${DETAIL_TILE.toFixed(2)};
   vec3 sel = step(vec3(0.004), raw);
@@ -763,7 +1068,7 @@ vec3 parcelTint(float t) {
   // rock term: a linear weight lerp gives a constant-width blur along the whole
   // grass/rock boundary, which is the giveaway that the mask is one threshold.
   vec3 hb = (raw + vec3(cg.a, cd.a, cr.a) * 0.35) * sel;
-  hb.z += (tvn(vWPos.xz * 3.0) - 0.5) * 0.16 * sel.z;
+  if (sel.z > 0.5) hb.z += (tvn(vWPos.xz * 3.0) - 0.5) * 0.16;
   float hmax = max(hb.x, max(hb.y, hb.z));
   gW = max(hb - (hmax - 0.16), 0.0) * sel;
   gW /= max(gW.x + gW.y + gW.z, 1e-4);
@@ -795,16 +1100,25 @@ vec3 parcelTint(float t) {
   // independent dryness field with a decorrelated hash offset so it appears in
   // patches, and faded out by 26m so it is a near-field material cue rather
   // than a texture that tiles to the horizon.
-  float dryM = smoothstep(0.44, 0.72, tvn(vWPos.xz * 0.105 + vec2(37.4, 11.9)));
   gCrack = 0.0;
   float dirtish = clamp(gW.y + gRoadW * 0.6, 0.0, 1.0);
-  if (dirtish * dryM > 0.02) {
-    float cellA = abs(tvn(vWPos.xz * 1.15) - 0.5);
-    float cellB = abs(tvn(vWPos.xz * 0.52 + 21.3) - 0.5);
-    gCrack = ((1.0 - smoothstep(0.012, 0.052, cellA)) * 0.62
-            + (1.0 - smoothstep(0.010, 0.042, cellB)) * 0.38)
-           * dryM * dirtish * (1.0 - smoothstep(9.0, 26.0, gDist));
-    col *= 1.0 - gCrack * 0.17;
+  // PERF, exact: the crazing needs dirt (dryM <= 1, so dirtish > 0.02) and the
+  // first 26 m (its range fade is exactly zero beyond), so the dryness tap and
+  // both cell taps are skipped everywhere else.
+  if (dirtish > 0.02 && gDist < 26.0) {
+#ifdef TERRAIN_MACRO
+    float dryM = smoothstep(0.44, 0.72, gMac.b);
+#else
+    float dryM = smoothstep(0.44, 0.72, tvn(vWPos.xz * 0.105 + vec2(37.4, 11.9)));
+#endif
+    if (dirtish * dryM > 0.02) {
+      float cellA = abs(tvn(vWPos.xz * 1.15) - 0.5);
+      float cellB = abs(tvn(vWPos.xz * 0.52 + 21.3) - 0.5);
+      gCrack = ((1.0 - smoothstep(0.012, 0.052, cellA)) * 0.62
+              + (1.0 - smoothstep(0.010, 0.042, cellB)) * 0.38)
+             * dryM * dirtish * (1.0 - smoothstep(9.0, 26.0, gDist));
+      col *= 1.0 - gCrack * 0.17;
+    }
   }
   // Per-parcel value jitter on the dirt, on a rotated lattice, so the baked
   // tile's own period stops being the only signal in the verge.
@@ -851,6 +1165,10 @@ vec3 parcelTint(float t) {
   // Macro breakup: large luminance swings plus a slow warm/cool hue drift.
   // Sampled in world XZ ONLY — never in a warped or stretched UV, which is what
   // combed the fields into wood grain.
+#ifdef TERRAIN_MACRO
+  col *= 0.85 + 0.31 * gMac.r;
+  col *= mix(vec3(1.09, 1.02, 0.88), vec3(0.92, 0.97, 1.06), gMac.g);
+#else
   float macro = tfbm(vWPos.xz * 0.0115);
   float macroMid = tfbm(vWPos.xz * 0.045);
   float macroB = tvn(vWPos.xz * 0.0031);
@@ -865,6 +1183,7 @@ vec3 parcelTint(float t) {
   col *= 0.90 + 0.20 * macro;
   col *= 0.95 + 0.10 * macroMid;
   col *= mix(vec3(1.09, 1.02, 0.88), vec3(0.92, 0.97, 1.06), macroB * 0.7 + macroC * 0.3);
+#endif
 
   // Worn rural track on top: twin wheel ruts read off the tent ramp.
   if (gRoadW > 0.003) {
@@ -910,18 +1229,23 @@ vec3 parcelTint(float t) {
   // monotonically with no dark band anywhere in it. A real swash reaches well
   // over a metre of vertical on a 1-in-20 beach, and the wet strip is the
   // single most legible thing about a shoreline.
-  float runUp = 1.30 + 0.45 * sin(tvn(vWPos.xz * 0.045) * 6.2832);
-  gWet = smoothstep(runUp, -0.10, aboveSea) * smoothstep(9.0, 3.0, vWPos.y);
-  col *= mix(vec3(1.0), vec3(0.50, 0.51, 0.55), gWet);
-  // SWASH LINE: the bright salt/foam rim left at the top of the last run-up,
-  // sitting between the wet strip and the dry sand. Without it the wet band is
-  // a gradient rather than an event.
-  float sw = (1.0 - smoothstep(0.0, 0.26, abs(aboveSea - runUp))) * beach;
-  col = mix(col, col * 1.24 + vec3(0.035), sw * 0.55);
-  // A second, seaward break line 6-9m out, driven by the same low-frequency
-  // field so it stays parallel to the shore without needing a shore normal.
-  float brk = (1.0 - smoothstep(0.0, 0.16, abs(aboveSea - runUp * 0.34))) * beach;
-  col = mix(col, col * 1.16, brk * 0.35);
+  // PERF, exact: runUp tops out at 1.75 m, so the wet band, the swash line
+  // (+0.26 m) and the break line all vanish above 2.01 m over the sea plane.
+  gWet = 0.0;
+  if (aboveSea < 2.1) {
+    float runUp = 1.30 + 0.45 * sin(tvn(vWPos.xz * 0.045) * 6.2832);
+    gWet = smoothstep(runUp, -0.10, aboveSea) * smoothstep(9.0, 3.0, vWPos.y);
+    col *= mix(vec3(1.0), vec3(0.50, 0.51, 0.55), gWet);
+    // SWASH LINE: the bright salt/foam rim left at the top of the last run-up,
+    // sitting between the wet strip and the dry sand. Without it the wet band is
+    // a gradient rather than an event.
+    float sw = (1.0 - smoothstep(0.0, 0.26, abs(aboveSea - runUp))) * beach;
+    col = mix(col, col * 1.24 + vec3(0.035), sw * 0.55);
+    // A second, seaward break line 6-9m out, driven by the same low-frequency
+    // field so it stays parallel to the shore without needing a shore normal.
+    float brk = (1.0 - smoothstep(0.0, 0.16, abs(aboveSea - runUp * 0.34))) * beach;
+    col = mix(col, col * 1.16, brk * 0.35);
+  }
 
   // NEAR-FIELD GRAIN. DETAIL_TILE is 3m against a 1024 bake, i.e. ~2.9mm per
   // texel at the tile but only ~6 texels per screen pixel at 2-4m — which is
@@ -932,7 +1256,9 @@ vec3 parcelTint(float t) {
   // clod scale and a soil-speck scale, the second only in the first 6m.
   if (gFine > 0.01) {
     vec2 fuv = vWPos.xz / ${FINE_TILE.toFixed(2)};
-    float g1 = texture2D(uGrassMap, fuv + stochOff(fuv * 0.11, 8.1)).a;
+    // Computed once here and reused by the normal band (same gFine gate).
+    gFineUv = fuv + stochOff(fuv * 0.11, 8.1);
+    float g1 = texture2D(uGrassMap, gFineUv).a;
     float g2 = texture2D(uDirtMap, fuv * 3.8 + 4.7).a;
     float micro = 1.0 - smoothstep(2.0, 9.0, gDist);
     // WEIGHTED BY THE CATEGORY THAT IS ACTUALLY THERE. Unweighted, the dirt
@@ -1013,7 +1339,7 @@ vec3 parcelTint(float t) {
     // shading response at all and none of the lighting work upstream shows.
     if (gFine > 0.01) {
       vec2 fuv = vWPos.xz / ${FINE_TILE.toFixed(2)};
-      vec3 fn = texture2D(uGrassN, fuv + stochOff(fuv * 0.11, 8.1)).xyz * 2.0 - 1.0;
+      vec3 fn = texture2D(uGrassN, gFineUv).xyz * 2.0 - 1.0;
       vec3 fm = texture2D(uDirtN, fuv * 3.8 + 4.7).xyz * 2.0 - 1.0;
       // Matched to the albedo band above: the same category weights, so a crack
       // that is not in the albedo cannot appear in the relief either. Strength
@@ -1038,9 +1364,12 @@ vec3 parcelTint(float t) {
     }
     nt = normalize(nt);
     // Tangent frame for a heightfield: T=+X, B=+Z around the world normal.
+    // texgen bakes n = (-dh/du, -dh/dv, 1) and the ground samples u=+X, v=+Z.
+    // The old cross(Z, N) gave T=-X on flat ground, mirroring every relief
+    // normal's X component (pre-smear review); cross(N, Z) is +X there.
     vec3 wN = gGeoN;
-    vec3 wT = normalize(cross(vec3(0.0, 0.0, 1.0), wN));
-    vec3 wB = cross(wN, wT);
+    vec3 wT = normalize(cross(wN, vec3(0.0, 0.0, 1.0)));
+    vec3 wB = cross(wT, wN);
     vec3 perturbed = normalize(wT * nt.x + wB * nt.y + wN * nt.z);
     if (gW.z > 0.02) {
       vec3 tw2 = triWeights(wN);
@@ -1110,8 +1439,16 @@ vec3 parcelTint(float t) {
   // polished bands then separate under the key instead of one flat 0.82 that
   // never catches a sheen anywhere on the peak. Grass and dirt keep a small
   // macro variance so open field is not one constant value either.
-  float rRock = mix(0.55, 0.88, gBed) + (tvn(vWPos.xz * 0.09) - 0.5) * 0.10;
-  roughnessFactor = gW.x * (0.93 + (tvn(vWPos.xz * 0.031) - 0.5) * 0.08)
+  // PERF, exact: each drift tap only runs where its category has weight.
+  float rRock = 0.0;
+  if (gW.z > 0.0) rRock = mix(0.55, 0.88, gBed) + (tvn(vWPos.xz * 0.09) - 0.5) * 0.10;
+  float rGrass = 0.0;
+#ifdef TERRAIN_MACRO
+  rGrass = gMac.a;
+#else
+  if (gW.x > 0.0) rGrass = tvn(vWPos.xz * 0.031);
+#endif
+  roughnessFactor = gW.x * (0.93 + (rGrass - 0.5) * 0.08)
                   + gW.y * 0.94
                   + gW.z * rRock;
   roughnessFactor = mix(roughnessFactor, 0.80, gRoadW);
@@ -1174,7 +1511,19 @@ vec3 parcelTint(float t) {
     };
 
     // Distinct program cache key so three doesn't share the patched shader.
-    mat.customProgramCacheKey = () => `terrain-splat-v7${quality.terrainCheap ? '-cheap' : ''}`;
+    mat.customProgramCacheKey = () =>
+      `terrain-splat-v9${quality.terrainCheap ? '-cheap' : ''}${macroTex && terrainDebug.macro ? '-macro' : ''}`;
+    // Perf-pass hook (debug builds only): in-page A/B of the baked macro map
+    // against the per-pixel noise it replaces, and of the chunk LOD, in one boot.
+    if (debugHooks) {
+      (window as unknown as Record<string, unknown>).__TERRAIN__ = {
+        setMacro: (on: boolean) => {
+          terrainDebug.macro = on;
+          mat.needsUpdate = true;
+        },
+        setLod: (d: number) => this.setLodDistance(d),
+      };
+    }
     return mat;
   }
 }

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { buildCharacter, poseCharacter, type CharacterRig } from '../gen/charactergen';
+import { buildCharacter, headCentre, poseCharacter, type CharacterRig } from '../gen/charactergen';
 import type { PhysicsWorld } from '../player/physics';
+import { HALF, TERRAIN_STEP, type Heightfield } from '../gen/terraingen';
 import type { LootItem } from '../match/loot';
 import {
   chestOf,
@@ -10,7 +11,7 @@ import {
   type Combatant,
 } from './types';
 import { PROFILES, profileForBot, tierForBot, type BotProfile, type SkillTier } from './profiles';
-import { Perception, type TargetMemory } from './perception';
+import { Perception, threatPos, type TargetMemory } from './perception';
 import { selectTarget, type ThreatChoice } from './threat';
 import { findCover, coverStillValid, type CoverSpot } from './cover';
 import { BOT_DAMAGE, BULLET_SPEED, Firearm, solveAim } from './firecontrol';
@@ -46,11 +47,32 @@ export type BotState =
 
 const MAX_HP = 100;
 const EYE_HEIGHT = 1.6;
+const CAPSULE_HEIGHT = 1.72;
+// The rendered crouch (pelvis -0.235 m, knees folded, soles re-levelled)
+// drops the head ~0.25 m. Eye and hitbox follow it so a crouched bot behind a
+// low wall is actually lower, to the AI and to bullets.
+const CROUCH_DROP = 0.25;
+/** Inside this range of the camera the root rides the RENDERED ground plane. */
+const SURFACE_SNAP_RANGE = 150;
+/**
+ * Beyond this range a bot drops out of the shadow pass (char-11): its shadow
+ * is a few texels at that distance and every caster is one more skinned draw.
+ */
+const SHADOW_RANGE = 60;
+/**
+ * Headshot sphere radius per metre of body scale. The rendered head is +/-9 cm
+ * across (helmet shell ~11 cm) and 22 cm chin to crown; the legacy 0.16 m
+ * sphere sat 12 cm low, on the neck and collar (char-m1).
+ */
+const HEAD_RADIUS = 0.12;
 
 const _eye = new THREE.Vector3();
 const _aimPoint = new THREE.Vector3();
 const _muzzle = new THREE.Vector3();
 const _tmp = new THREE.Vector3();
+const _sphere = new THREE.Sphere();
+const _head = new THREE.Vector3();
+const _groundN = new THREE.Vector3();
 
 export class Bot implements Combatant {
   /**
@@ -59,6 +81,12 @@ export class Bot implements Combatant {
    * pointless skinning solves. Never touched by the game.
    */
   static posing = true;
+  /**
+   * Unit vector from the ground TOWARD the sun, refreshed by Match each frame;
+   * null = unknown. Lets an off-screen bot whose SHADOW is in view still be
+   * posed, so the shadow does not slide along with frozen legs (sim-c2 audit).
+   */
+  static sunDir: THREE.Vector3 | null = null;
 
   readonly rig: CharacterRig;
   readonly id: number;
@@ -119,6 +147,42 @@ export class Bot implements Combatant {
   private lootTarget: LootItem | null = null;
   private lootCheckT = -999;
 
+  // presentation (per render frame, never per sim step)
+  /** Director tick of this bot's last sim update, and its LOD stride then. */
+  simTick = 0;
+  simStride = 1;
+  /** Body state at the start of the last sim update: the rig renders
+   *  between this and the current state, so motion is smooth at every LOD. */
+  private prevX = 0;
+  private prevY = 0;
+  private prevZ = 0;
+  private prevYaw = 0;
+  private prevWalk = 0;
+  private poseDirty = true;
+  /** Rendered head centre relative to loco.pos (world axes): the headshot sphere. */
+  private headOff = new THREE.Vector3();
+  /** Root-space head centre, idle standing and idle crouched (per-bot scale baked in). */
+  private headStand = new THREE.Vector3();
+  private headCrouch = new THREE.Vector3();
+  /** True while headOff comes from the live rendered pose (present); else analytic. */
+  private headPosed = false;
+  /** Sim ticks since present() last measured the head, and the crouch it saw. */
+  private headPoseTicks = 0;
+  private headPoseCrouch = 0;
+  /** Per-seed body scale (0.925-1.07): hitbox height and head radius follow it. */
+  private bodyScale = 1;
+  /** Rendered terrain triangle of the cached cell: false = (a,b,c), true = (d,b,c). */
+  private cellUpper = false;
+  /** Rendered-ground cache: the terrain-mesh cell under the sim body and its
+   *  four lattice-corner heights. Refilled only when the body changes cell
+   *  (2.34 m, ~0.4 s at run speed); the plane itself is a few flops. */
+  private cellI = NaN;
+  private cellJ = NaN;
+  private cellA = 0;
+  private cellB = 0;
+  private cellC = 0;
+  private cellD = 0;
+
   constructor(
     id: number,
     spawn: THREE.Vector3,
@@ -133,11 +197,21 @@ export class Bot implements Combatant {
     this.rig = buildCharacter(1000 + id * 17);
     this.rng = new DetRng(9001 + id * 7919);
     this.loco = new Locomotion(spawn, this.rng.next() * Math.PI * 2);
+    this.snapPresentation();
     this.perception = new Perception(this.rng.next());
     this.firearm = new Firearm(this.profile, this.startingReserve());
     this.medkits = this.profile.usesHeals ? (this.rng.chance(0.45) ? 1 : 0) : 0;
     this.bandages = this.profile.usesHeals ? 1 + Math.floor(this.rng.next() * 3) : 0;
-    this.capsuleId = world.addCapsule(this.loco.pos, 0.36, 1.72, `bot:${id}`);
+    this.bodyScale = this.rig.mesh.scale.y;
+    this.calibrateHead();
+    this.capsuleId = world.addCapsule(
+      this.loco.pos,
+      0.36,
+      CAPSULE_HEIGHT * this.bodyScale,
+      `bot:${id}`,
+      HEAD_RADIUS * this.bodyScale
+    );
+    this.analyticHead();
     // First patrol tick picks a real destination — zone state is not known yet.
     this.wander.copy(spawn);
   }
@@ -153,7 +227,56 @@ export class Bot implements Combatant {
   }
 
   get eyeHeight(): number {
+    return EYE_HEIGHT - CROUCH_DROP * this.loco.crouch;
+  }
+
+  /** Eye height at crouch 0: the stance the damage bands are authored for. */
+  get standingEyeHeight(): number {
     return EYE_HEIGHT;
+  }
+
+  /** Feet on the analytic terrain as of the last tick (presentation probe). */
+  get onTerrain(): boolean {
+    return this.loco.onTerrain;
+  }
+
+  /** 0..1 commanded speed this tick (presentation probe). */
+  get speed01(): number {
+    return this.loco.speed01;
+  }
+
+  /** Hitbox height right now (crouch and per-seed body scale included). */
+  private get capsuleHeight(): number {
+    return (CAPSULE_HEIGHT - CROUCH_DROP * this.loco.crouch) * this.bodyScale;
+  }
+
+  /**
+   * Measure the rendered head once per rig: idle standing and idle crouched,
+   * in root space with this seed's scale. analyticHead() blends the two by
+   * crouch for any bot whose skeleton is not being solved (off-screen, posing
+   * off); present() replaces it with the live posed head when it is.
+   */
+  private calibrateHead(): void {
+    const opts = { walkPhase: 0, speed01: 0, aimPitch: 0, crouch: 0, dead: 0 };
+    poseCharacter(this.rig, opts);
+    headCentre(this.rig, this.headStand);
+    opts.crouch = 1;
+    poseCharacter(this.rig, opts);
+    headCentre(this.rig, this.headCrouch);
+    this.poseDirty = true;
+  }
+
+  /** Head sphere from the stance alone (no skeleton solve): crouch blend, sim yaw. */
+  private analyticHead(): void {
+    const c = this.loco.crouch;
+    const hs = this.headStand;
+    const hc = this.headCrouch;
+    const lx = hs.x + (hc.x - hs.x) * c;
+    const lz = hs.z + (hc.z - hs.z) * c;
+    const cy = Math.cos(this.loco.yaw);
+    const sy = Math.sin(this.loco.yaw);
+    this.headOff.set(lx * cy + lz * sy, hs.y + (hc.y - hs.y) * c, -lx * sy + lz * cy);
+    this.world.setCapsuleHead(this.capsuleId, this.headOff);
   }
 
   get alive(): boolean {
@@ -230,6 +353,15 @@ export class Bot implements Combatant {
     this.world.updateCapsule(this.capsuleId, this.loco.pos, on && this.alive);
   }
 
+  /** Probe hook (match.ts headProbe): hold a stance without running the AI. */
+  forceCrouchForProbe(c: number): void {
+    this.loco.crouch = c;
+    this.world.updateCapsule(this.capsuleId, this.loco.pos, true, this.capsuleHeight);
+    this.headPosed = false;
+    this.analyticHead();
+    this.poseDirty = true;
+  }
+
   /** Put the bot back on its feet at a known spot with a full magazine. */
   resetTo(pos: THREE.Vector3, yaw: number, hp = MAX_HP): void {
     this.loco.pos.copy(pos);
@@ -257,7 +389,13 @@ export class Bot implements Combatant {
     this.clearCover();
     this.lootTarget = null;
     this.healLeft = 0;
-    this.world.updateCapsule(this.capsuleId, this.loco.pos, this.simEnabled);
+    this.loco.crouch = 0;
+    // Unknown until the next tick settles the body: no surface snap meanwhile.
+    this.loco.onTerrain = false;
+    this.snapPresentation();
+    this.world.updateCapsule(this.capsuleId, this.loco.pos, this.simEnabled, CAPSULE_HEIGHT * this.bodyScale);
+    this.headPosed = false;
+    this.analyticHead();
   }
 
   // --- main tick ------------------------------------------------------------
@@ -265,14 +403,25 @@ export class Bot implements Combatant {
   fixedUpdate(dt: number, ctx: AiContext, lod = 0): void {
     this.now = ctx.time;
     if (this.state === 'dead') {
+      // A body does not move: render where it lies, no interpolation.
+      this.prevX = this.loco.pos.x;
+      this.prevY = this.loco.pos.y;
+      this.prevZ = this.loco.pos.z;
+      this.prevYaw = this.loco.yaw;
+      this.prevWalk = this.loco.walkPhase;
       if (this.deadT < 1) {
         this.deadT = Math.min(1, this.deadT + dt * 1.6);
-        this.pose();
+        this.poseDirty = true;
       }
       return;
     }
     if (!this.simEnabled) return;
 
+    this.prevX = this.loco.pos.x;
+    this.prevY = this.loco.pos.y;
+    this.prevZ = this.loco.pos.z;
+    this.prevYaw = this.loco.yaw;
+    this.prevWalk = this.loco.walkPhase;
     this.stateT += dt;
     this.suppression *= Math.exp(-dt / 2.6);
     this.firearm.update(dt);
@@ -284,8 +433,21 @@ export class Bot implements Combatant {
     this.act(dt, ctx, choice);
 
     this.loco.endTick(dt, this.world);
-    this.world.updateCapsule(this.capsuleId, this.loco.pos, true);
-    this.pose();
+    this.world.updateCapsule(this.capsuleId, this.loco.pos, true, this.capsuleHeight);
+    // The posed head is trusted for at most MAX_STEPS ticks without a render
+    // frame and only while the stance it was measured in holds: AI drills step
+    // thousands of ticks between frames, and a crouch behind cover must drop
+    // the head sphere at once, not on the next rendered frame.
+    if (
+      this.headPosed &&
+      (++this.headPoseTicks > 6 || Math.abs(this.loco.crouch - this.headPoseCrouch) > 0.1)
+    ) {
+      this.headPosed = false;
+    }
+    if (!this.headPosed) this.analyticHead();
+    // Posing is presentation: it happens once per RENDER frame in present(),
+    // not on every sim step (up to five per frame on a slow one).
+    this.poseDirty = true;
   }
 
   // --- decision -------------------------------------------------------------
@@ -356,8 +518,10 @@ export class Bot implements Combatant {
     }
     this.targetCid = target ? target.cid : -1;
 
-    // Out of contact: survival chores in priority order.
-    if (this.wantsHeal() && this.hasHeal()) {
+    // Out of contact: survival chores in priority order. Not while still
+    // taking damage: zone ticks every 0.5 s abort the heal, the item is spent,
+    // and the next tick used to start another until the bag was empty.
+    if (this.wantsHeal() && this.hasHeal() && t - this.lastHurtT > 1.5) {
       this.startHeal();
       return;
     }
@@ -548,8 +712,10 @@ export class Bot implements Combatant {
       if (this.seekCover(ctx, mem, 'fight')) return;
     }
 
-    // Facing.
-    const aimAt = mem.visible ? target.pos : mem.lastSeenPos;
+    // Facing. A threat known only by ear is faced where it was HEARD; its
+    // lastSeenPos is still the island origin.
+    const believed = threatPos(mem);
+    const aimAt = mem.visible ? target.pos : believed;
     this.loco.faceTowards(dt, aimAt.x, aimAt.z, 5.6);
     eyeOf(this, _eye);
     chestOf(target, _aimPoint);
@@ -572,8 +738,8 @@ export class Bot implements Combatant {
       if (underFire && this.profile.usesCover) {
         // Taking fire from somewhere unseen and nowhere to hide: at least stop
         // standing in the beaten zone. Move across it, not into it.
-        const ax = this.loco.pos.x - mem.lastSeenPos.x;
-        const az = this.loco.pos.z - mem.lastSeenPos.z;
+        const ax = this.loco.pos.x - believed.x;
+        const az = this.loco.pos.z - believed.z;
         const l = Math.hypot(ax, az) || 1;
         this.loco.seek(
           dt,
@@ -584,7 +750,7 @@ export class Bot implements Combatant {
         );
       } else {
         // Lost them: push to the last known position rather than freezing.
-        this.loco.seek(dt, mem.lastSeenPos.x, mem.lastSeenPos.z, RUN * 0.8, this.world);
+        this.loco.seek(dt, believed.x, believed.z, RUN * 0.8, this.world);
       }
     } else if (dist > this.profile.maxEngageRange * 0.8) {
       this.loco.seek(dt, aimAt.x, aimAt.z, RUN, this.world);
@@ -622,7 +788,7 @@ export class Bot implements Combatant {
       return;
     }
 
-    const aimAt = mem.visible ? target.pos : mem.lastSeenPos;
+    const aimAt = mem.visible ? target.pos : threatPos(mem);
     const d = Math.hypot(spot.pos.x - this.loco.pos.x, spot.pos.z - this.loco.pos.z);
 
     if (!this.coverArrived) {
@@ -717,21 +883,21 @@ export class Bot implements Combatant {
     const t = ctx.time;
     this.retreatT += dt;
     this.loco.crouch = 0;
-    const threatPos = mem ? (mem.visible && target ? target.pos : mem.lastSeenPos) : null;
+    const threat = mem ? (mem.visible && target ? target.pos : threatPos(mem)) : null;
 
-    if (!this.coverSpot && threatPos && t - this.coverQueryT > 1.5 && ctx.coverQueriesLeft > 0) {
+    if (!this.coverSpot && threat && t - this.coverQueryT > 1.5 && ctx.coverQueriesLeft > 0) {
       ctx.coverQueriesLeft--;
       this.coverQueryT = t;
-      this.coverSpot = findCover(ctx, this, this.profile, this.rng, threatPos, 'break', 8);
+      this.coverSpot = findCover(ctx, this, this.profile, this.rng, threat, 'break', 8);
       this.coverArrived = false;
     }
 
     if (this.coverSpot) {
       const d = this.loco.seek(dt, this.coverSpot.pos.x, this.coverSpot.pos.z, SPRINT, this.world);
       if (d < 1.3) this.coverArrived = true;
-    } else if (threatPos) {
+    } else if (threat) {
       // No cover: put ground between us.
-      const away = _tmp.set(this.loco.pos.x - threatPos.x, 0, this.loco.pos.z - threatPos.z).normalize();
+      const away = _tmp.set(this.loco.pos.x - threat.x, 0, this.loco.pos.z - threat.z).normalize();
       this.loco.seek(dt, this.loco.pos.x + away.x * 20, this.loco.pos.z + away.z * 20, SPRINT, this.world);
     } else {
       this.setState('patrol');
@@ -772,7 +938,7 @@ export class Bot implements Combatant {
     if (t - this.coverQueryT < 1.2 || ctx.coverQueriesLeft <= 0) return false;
     ctx.coverQueriesLeft--;
     this.coverQueryT = t;
-    const spot = findCover(ctx, this, this.profile, this.rng, mem.lastSeenPos, intent, 8);
+    const spot = findCover(ctx, this, this.profile, this.rng, threatPos(mem), intent, 8);
     if (!spot) return false;
     this.coverSpot = spot;
     this.coverArrived = false;
@@ -863,16 +1029,166 @@ export class Bot implements Combatant {
 
   // --- presentation ---------------------------------------------------------
 
-  private pose(): void {
-    if (!Bot.posing) return;
-    this.rig.root.position.copy(this.loco.pos);
-    this.rig.root.rotation.y = this.loco.yaw;
+  /** Render the current state with no interpolation (spawn, drill reset). */
+  private snapPresentation(): void {
+    this.prevX = this.loco.pos.x;
+    this.prevY = this.loco.pos.y;
+    this.prevZ = this.loco.pos.z;
+    this.prevYaw = this.loco.yaw;
+    this.prevWalk = this.loco.walkPhase;
+    this.poseDirty = true;
+  }
+
+  /**
+   * Rendered terrain plane (terrainSurfaceY's triangle split) minus the
+   * analytic height at the sim body. Corner heights are cached per lattice
+   * cell, so a bot pays four heightfield samples per cell crossed instead of
+   * four or five per frame.
+   */
+  private surfaceOffset(hf: Heightfield, p: THREE.Vector3): number {
+    const gx = (p.x + HALF) / TERRAIN_STEP;
+    const gz = (p.z + HALF) / TERRAIN_STEP;
+    const i = Math.floor(gx);
+    const j = Math.floor(gz);
+    if (i !== this.cellI || j !== this.cellJ) {
+      this.cellI = i;
+      this.cellJ = j;
+      const x0 = -HALF + i * TERRAIN_STEP;
+      const z0 = -HALF + j * TERRAIN_STEP;
+      this.cellA = hf.height(x0, z0);
+      this.cellB = hf.height(x0 + TERRAIN_STEP, z0);
+      this.cellC = hf.height(x0, z0 + TERRAIN_STEP);
+      this.cellD = hf.height(x0 + TERRAIN_STEP, z0 + TERRAIN_STEP);
+    }
+    const u = gx - i;
+    const v = gz - j;
+    const a = this.cellA;
+    const b = this.cellB;
+    const c = this.cellC;
+    const d = this.cellD;
+    this.cellUpper = u + v > 1;
+    const plane = !this.cellUpper ? a + (b - a) * u + (c - a) * v : d + (b - d) * (1 - v) + (c - d) * (1 - u);
+    return plane - p.y;
+  }
+
+  /**
+   * Off-screen body, on-screen shadow? One sphere over the shadow a 1.8 m
+   * figure throws along the anti-sun direction (length capped at 12 m), only
+   * inside the shadow-casting range. A bot it catches is posed like a visible
+   * one, so its shadow walks instead of sliding with frozen legs.
+   */
+  private shadowInView(frustum: THREE.Frustum, x: number, y: number, z: number, d2: number): boolean {
+    const s = Bot.sunDir;
+    if (!s || s.y <= 0.05 || d2 >= SHADOW_RANGE * SHADOW_RANGE) return false;
+    const h = Math.hypot(s.x, s.z);
+    if (h < 1e-4) return false;
+    const len = Math.min(12, (1.8 * h) / s.y);
+    _sphere.center.set(x - (s.x / h) * len * 0.5, y + 0.3, z - (s.z / h) * len * 0.5);
+    _sphere.radius = len * 0.5 + 0.6;
+    return frustum.intersectsSphere(_sphere);
+  }
+
+  /**
+   * World normal of the rendered terrain triangle the last surfaceOffset()
+   * landed in, from the same four cached corners: no heightfield sample.
+   */
+  private surfaceNormal(out: THREE.Vector3): THREE.Vector3 {
+    const s = TERRAIN_STEP;
+    const gx = this.cellUpper ? (this.cellD - this.cellC) / s : (this.cellB - this.cellA) / s;
+    const gz = this.cellUpper ? (this.cellD - this.cellB) / s : (this.cellC - this.cellA) / s;
+    return out.set(-gx, 1, -gz).normalize();
+  }
+
+  /**
+   * Once per render frame (BotDirector.present). The root transform is always
+   * synced, so an off-screen bot's shadow still stands where the bot does; the
+   * skeleton solve only runs for bots inside the view frustum.
+   *
+   * Inside SURFACE_SNAP_RANGE an on-screen bot whose feet rest on the terrain
+   * has its root lifted onto the RENDERED ground plane, not the analytic curve
+   * the physics walks on; across a hollow the two differ by centimetres and
+   * the feet and contact patch were buried (CLAUDE.md). A bot standing on a
+   * floor box keeps its physics height. The snap costs no heightfield sample
+   * per frame: the grounded flag comes from Locomotion and the plane from the
+   * per-bot lattice-cell cache (surfaceOffset). Off-screen bots skip it; a few
+   * centimetres on a shadow root do not show.
+   */
+  present(hf: Heightfield, focus: THREE.Vector3, frustum: THREE.Frustum | null, k: number): void {
+    if (!Bot.posing) {
+      this.headPosed = false;
+      return;
+    }
+    const p = this.loco.pos;
+    // Shadow gate BEFORE the still-bot early return (review-1 major): a corpse
+    // or idle bot stops marking poseDirty, and a gate set after that return
+    // froze castShadow at whatever it was when the bot went still.
+    const dx = p.x - focus.x;
+    const dz = p.z - focus.z;
+    const d2 = dx * dx + dz * dz;
+    this.rig.mesh.castShadow = d2 < SHADOW_RANGE * SHADOW_RANGE;
+    const moving =
+      this.prevX !== p.x || this.prevY !== p.y || this.prevZ !== p.z || this.prevYaw !== this.loco.yaw;
+    if (!this.poseDirty && !moving) return;
+    const ex = p.x - this.prevX;
+    const ey = p.y - this.prevY;
+    const ez = p.z - this.prevZ;
+    // A jump no sim tick can make (a drill reset, a spawn) snaps.
+    if (ex * ex + ey * ey + ez * ez > 9) k = 1;
+    const x = this.prevX + ex * k;
+    const z = this.prevZ + ez * k;
+    let y = this.prevY + ey * k;
+    let dYaw = this.loco.yaw - this.prevYaw;
+    dYaw -= Math.round(dYaw / (Math.PI * 2)) * Math.PI * 2;
+    this.rig.root.rotation.y = this.prevYaw + dYaw * k;
+    if (frustum) {
+      _sphere.center.set(x, y + 0.9, z);
+      _sphere.radius = 1.4;
+      if (!frustum.intersectsSphere(_sphere) && !this.shadowInView(frustum, x, y, z, d2)) {
+        this.rig.root.position.set(x, y, z);
+        // Skeleton frozen: the headshot sphere falls back to the stance blend.
+        this.headPosed = false;
+        return; // stays dirty until seen
+      }
+    }
+    let snapDy = 0;
+    let groundNormal: THREE.Vector3 | undefined;
+    // onTerrain = the last move ended within 3 cm of the analytic curve (never
+    // on a box top). No vy term: a bot walking downhill micro-falls a few mm
+    // on ~16% of ticks and the snap flickered at tick rate (sim-c2 audit);
+    // surfaceOffset is plane - p.y, so a hovering root still lands exactly on
+    // the rendered plane.
+    if (this.loco.onTerrain && d2 < SURFACE_SNAP_RANGE * SURFACE_SNAP_RANGE) {
+      // The offset from the analytic curve to the rendered plane is measured
+      // at the SIM position and carried across the interpolated frames; it
+      // changes slowly. The same cached triangle tilts the contact patch.
+      snapDy = this.surfaceOffset(hf, p);
+      y += snapDy;
+      groundNormal = this.surfaceNormal(_groundN);
+    }
+    this.rig.root.position.set(x, y, z);
+    this.poseDirty = false;
     poseCharacter(this.rig, {
-      walkPhase: this.loco.walkPhase,
+      walkPhase: this.prevWalk + (this.loco.walkPhase - this.prevWalk) * k,
       speed01: this.loco.speed01,
       aimPitch: this.aimPitch,
       crouch: this.loco.crouch,
       dead: this.deadT,
+      groundNormal,
     });
+    // Headshot volume = the posed head shape (scale, crouch, lean, aim pitch),
+    // placed on the LATEST sim state the capsule stands on (char-m1). With
+    // render interpolation the drawn model trails the sim by up to one sim
+    // stride, so the sphere can lead the drawn head by that much; that is
+    // interpolation latency, accepted. Rotated by the sim yaw, not the
+    // interpolated root yaw, so the volume does not depend on render alpha.
+    headCentre(this.rig, _head);
+    const ry = this.loco.yaw;
+    const cy = Math.cos(ry);
+    const sy = Math.sin(ry);
+    this.headOff.set(_head.x * cy + _head.z * sy, _head.y + snapDy, -_head.x * sy + _head.z * cy);
+    this.world.setCapsuleHead(this.capsuleId, this.headOff);
+    this.headPosed = true;
+    this.headPoseTicks = 0;
+    this.headPoseCrouch = this.loco.crouch;
   }
 }

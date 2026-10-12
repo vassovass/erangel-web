@@ -218,6 +218,13 @@ async function main() {
       fail(`value ladder: ${audit.count} slot violations over ${audit.seeds} seeds`);
     }
 
+    // --- wrist-palm gap (overnight char c2) --------------------------------
+    const weld = await page.evaluate(() => window.__WELD__());
+    console.log(`wrist-palm gap: support ${(weld.support * 100).toFixed(1)}cm, grip ${(weld.grip * 100).toFixed(1)}cm`);
+    if (weld.support > 0.03 || weld.grip > 0.03) {
+      fail(`wrist-palm gap ${weld.support.toFixed(3)} / ${weld.grip.toFixed(3)}m — a forearm ends short of its hand`);
+    }
+
     // --- albedo variance: is there any pattern on the cloth at all? ----------
     const cloth = await page.evaluate(() => window.__CLOTH__());
     console.log(`cloth luma sigma: min=${cloth.min.toFixed(4)}`);

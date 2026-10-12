@@ -36,20 +36,37 @@ export type Surf = readonly [number, number, number];
 // Roughness is authored against a key light of intensity ~22 (see sky.ts). At
 // that level anything under ~0.55 roughness throws a specular lobe that clips
 // to white, which is how cycle 2 ended up with cream boots and a white rifle
-// measured BRIGHTER than the ground they stood on. Every slot here is at or
-// above the roughness where its highlight stays a sheen.
+// measured BRIGHTER than the ground they stood on. Most slots sit at or above
+// that line; the deliberate exceptions are SKIN 0.50 (warm wrap, c2), GLOVE
+// 0.48 (c2), METAL 0.46 (a conductor with F0 base colour) and POLY 0.52, each
+// argued at its definition. Measure lit highlight luma before adding another.
 export const SURF_CLOTH: Surf = [0.90, 0.0, 0.30];
-export const SURF_SKIN: Surf = [0.62, 0.0, 0.20];
+// Skin is FLAGGED by a negative rim weight (the shader reads abs() for the rim
+// and sign() for a red-shifted wrap, so no extra vertex stream). 0.50 roughness
+// with the warm wrap is what stops a face reading as clay (overnight char c2).
+export const SURF_SKIN: Surf = [0.50, 0.0, -0.20];
 export const SURF_HAIR: Surf = [0.82, 0.0, 0.28];
-export const SURF_LEATHER: Surf = [0.64, 0.0, 0.22];
+// Leather and the helmet shell sit a notch glossier than cloth so boots and
+// the helmet crown carry their own sheen (overnight c1). 0.58 still stays
+// clear of the ~0.55 white-clip line above. Boots only since c2 (simchar-3).
+export const SURF_LEATHER: Surf = [0.58, 0.0, 0.24];
+// Gloves and the wrist cuff ring went glossier in c2 (PROGRESS: 'gloves 0.48')
+// so the hands separate from the weapon band. Split from SURF_LEATHER so that
+// decision no longer drags the boots under the clip line with it. Lit glove
+// highlight luma is unmeasured at this value.
+export const SURF_GLOVE: Surf = [0.48, 0.0, 0.24];
 export const SURF_WEBBING: Surf = [0.76, 0.0, 0.34];
 export const SURF_PACK: Surf = [0.80, 0.0, 0.46];
 // Painted steel, not a mirror: the crown highlight has to be a broad soft band.
-export const SURF_HELMET: Surf = [0.62, 0.0, 0.42];
-// Parkerised steel. metalness 1.0 with a high roughness gives a dark, tinted,
-// broad sheen; the old 0.85/0.46 gave a bright grazing lobe on a light base and
-// the rifle became the brightest object in the frame.
-export const SURF_METAL: Surf = [0.66, 1.0, 0.18];
+export const SURF_HELMET: Surf = [0.56, 0.0, 0.50];
+// Parkerised steel as a real CONDUCTOR (overnight char c2). As a 0.65 dielectric
+// the receiver lit to ~RGB(190,175,160) in sun, brighter than the ground, and
+// the rifle read as a beige toy. Metalness 1 with the base colour authored as
+// F0 (~0.18 linear) kills the diffuse term: under the per-material PMREM at
+// envMapIntensity 0.16 the gun is a dark grey with one tight sun lobe, which is
+// the dark-steel-against-leather contrast the references carry. (Cycle 1's
+// black blockout was F0 0.033 on a 0.20-luma base, not metalness itself.)
+export const SURF_METAL: Surf = [0.46, 1.0, 0.18];
 export const SURF_GUNWOOD: Surf = [0.66, 0.0, 0.26];
 export const SURF_POLY: Surf = [0.52, 0.0, 0.30];
 export const SURF_RUBBER: Surf = [0.92, 0.0, 0.16];
@@ -129,6 +146,13 @@ export interface BoxOpts {
   blend?: Blend;
   xf?: THREE.Matrix4;
   slot?: number;
+  /**
+   * Chamfer width in metres (0 = hard box). A padded plate or a stuffed lid
+   * has a rounded edge that catches the key as a highlight line; a 90-degree
+   * flat-shaded edge reads as an untextured blockout. Costs +72 verts a box,
+   * so it goes on the large gear boxes only.
+   */
+  bevel?: number;
 }
 
 const QUAD_FACES: ReadonlyArray<readonly [number, number, number, number]> = [
@@ -354,6 +378,11 @@ export class SkinBuilder {
     // vert(): the authoring stream must record the box in BIND-WORLD space,
     // and only the optional hold-pose xf counts as a change of frame.
     const p = new THREE.Vector3();
+    if ((o.bevel ?? 0) > 0) {
+      const P = corners.map((c) => new THREE.Vector3(c[0], c[1], c[2]).applyMatrix4(m));
+      this.bevelBox(bone, P, o.bevel as number, o, surf, slot);
+      return;
+    }
     for (const face of QUAD_FACES) {
       const base = this.count;
       for (const ci of face) {
@@ -363,6 +392,67 @@ export class SkinBuilder {
       }
       this.tri(base, base + 1, base + 2);
       this.tri(base, base + 2, base + 3);
+    }
+  }
+
+  /**
+   * Chamfered box: each face inset within its own plane, a strip across every
+   * edge and a triangle at every corner. Nothing is shared between those
+   * pieces, so computeVertexNormals keeps each flat and the strip carries the
+   * 45-degree normal that lights as an edge highlight.
+   */
+  private bevelBox(bone: number, P: THREE.Vector3[], c: number, o: BoxOpts, surf: Surf, slot: number): void {
+    const centre = new THREE.Vector3();
+    for (const v of P) centre.add(v);
+    centre.multiplyScalar(1 / 8);
+    const inset: Array<Map<number, THREE.Vector3>> = [];
+    for (const face of QUAD_FACES) {
+      const mp = new Map<number, THREE.Vector3>();
+      for (let k = 0; k < 4; k++) {
+        const ci = face[k];
+        const a = P[face[(k + 3) % 4]].clone().sub(P[ci]);
+        const b2 = P[face[(k + 1) % 4]].clone().sub(P[ci]);
+        const la = Math.max(1e-6, a.length()), lb = Math.max(1e-6, b2.length());
+        mp.set(ci, P[ci].clone()
+          .addScaledVector(a, Math.min(c, la * 0.3) / la)
+          .addScaledVector(b2, Math.min(c, lb * 0.3) / lb));
+      }
+      inset.push(mp);
+    }
+    const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), mid = new THREE.Vector3();
+    const emit = (pts: THREE.Vector3[]): void => {
+      // Outward winding check against the box centre.
+      e1.subVectors(pts[1], pts[0]);
+      e2.subVectors(pts[2], pts[0]);
+      e1.cross(e2);
+      mid.set(0, 0, 0);
+      for (const q of pts) mid.add(q);
+      mid.multiplyScalar(1 / pts.length).sub(centre);
+      const ordered = e1.dot(mid) < 0 ? pts.slice().reverse() : pts;
+      const base = this.count;
+      for (const q of ordered) this.vert(bone, q.x, q.y, q.z, o.color, surf, o.xf, o.blend, slot);
+      this.tri(base, base + 1, base + 2);
+      if (ordered.length === 4) this.tri(base, base + 2, base + 3);
+    };
+    QUAD_FACES.forEach((face, fi) => emit(face.map((ci) => inset[fi].get(ci) as THREE.Vector3)));
+    for (let fi = 0; fi < QUAD_FACES.length; fi++) {
+      const face = QUAD_FACES[fi];
+      for (let k = 0; k < 4; k++) {
+        const a = face[k], b2 = face[(k + 1) % 4];
+        for (let fj = fi + 1; fj < QUAD_FACES.length; fj++) {
+          const g = QUAD_FACES[fj];
+          if (!g.includes(a) || !g.includes(b2)) continue;
+          emit([
+            inset[fi].get(a) as THREE.Vector3, inset[fi].get(b2) as THREE.Vector3,
+            inset[fj].get(b2) as THREE.Vector3, inset[fj].get(a) as THREE.Vector3,
+          ]);
+        }
+      }
+    }
+    for (let ci = 0; ci < 8; ci++) {
+      const pts: THREE.Vector3[] = [];
+      QUAD_FACES.forEach((face, fi) => { if (face.includes(ci)) pts.push(inset[fi].get(ci) as THREE.Vector3); });
+      if (pts.length === 3) emit(pts);
     }
   }
 
@@ -439,6 +529,11 @@ export interface BakeOpts {
   camo?: number;
   /** slots that take the camo pass */
   camoSlots?: readonly number[];
+  /**
+   * Fold mask 0..1 per vertex (authoring position, slot, primary bone). The
+   * shader turns it into compression-fold relief and trough darkening.
+   */
+  foldAt?: (x: number, y: number, z: number, slot: number, bone: number) => number;
 }
 
 /**
@@ -480,6 +575,11 @@ export function bakeShading(
   const xfMask = geo.userData.xfMask as Uint8Array | undefined;
   const slots = geo.userData.slot as Uint8Array | undefined;
   const n = pos.count;
+  const skinIdx = geo.getAttribute('skinIndex');
+  const srfAttr = geo.getAttribute('aSurf');
+  // aFold = (fold mask, per-bot shader-noise offset).
+  const fold = new Float32Array(n * 2);
+  const noiseOff = hash2(seed, 0x51f);
   // Per-instance offset so no two bots wear the same wear pattern.
   const ox = (seed % 97) * 0.37, oz = (seed % 53) * 0.61;
   // Normalise the dust tint so its brightest channel is 1: it can then only
@@ -494,13 +594,12 @@ export function bakeShading(
     const xf = xfMask ? xfMask[i] === 1 : false;
     const nx = nrm.getX(i), ny = nrm.getY(i), nz = nrm.getZ(i);
 
-    // Sky occlusion: up-facing cloth catches the dome, down-facing loses it.
-    // Parts built through the hold-pose xf have their normals in a rotated
-    // frame, so a world-up test on them is meaningless — they take the flat
-    // mid value instead of a bogus gradient.
-    let ao = xf
-      ? 0.86
-      : (0.64 + 0.36 * (ny * 0.5 + 0.5)) * (0.90 + 0.10 * Math.min(1, ay / 1.1));
+    // Occluder and shelf terms ONLY (overnight c1). The old up/down sky ramp
+    // repeated what the shader's hemispheric probe already does from the LIVE
+    // world normal, so every down- or side-facing vertex started at 0.58-0.82
+    // with no occluder at all, and on corpses and crouches the ramp sat on the
+    // wrong faces because it was baked from bind-pose normals.
+    let ao = 1;
 
     if (!xf) {
       for (let o2 = 0; o2 < occluders.length; o2++) {
@@ -530,9 +629,10 @@ export function bakeShading(
       1 + (vnoise3(ax * 11 + ox, ay * 11, az * 11 + oz, seed) - 0.5) * fabric * 2
         + (vnoise3(ax * 2.2 + ox, ay * 2.2, az * 2.2 + oz, seed ^ 0x5f3) - 0.5) * grunge * 2;
 
-    // Direct light sees only a softened share of the cavity term; the full
-    // term goes to `aAO` for the indirect path.
-    const aoDirect = Math.pow(ao, 0.45);
+    // Direct light sees only a token share of the cavity term (it was ao^0.45,
+    // which with the shader grime and the indirect AO counted a crease three
+    // times); the full term goes to `aAO` for the indirect path.
+    const aoDirect = Math.pow(ao, 0.15);
     const f = aoDirect * m;
     let r = col.getX(i) * f, g = col.getY(i) * f, bl = col.getZ(i) * f;
 
@@ -569,9 +669,18 @@ export function bakeShading(
     }
     col.setXYZ(i, r, g, bl);
     aoAttr.setX(i, ao);
+    // Cloth only, by the SAME test the shader's clothK uses (rough, non-metal):
+    // a rolled forearm is a JACKET-slot loft whose wrist rings are SURF_SKIN,
+    // and slot alone put the elbow and cuff creases on bare skin.
+    if (o.foldAt && slots && !xf && srfAttr.getX(i) >= 0.66 && srfAttr.getY(i) === 0) {
+      const fm = o.foldAt(ax, ay, az, slots[i], skinIdx ? skinIdx.getX(i) : 0);
+      fold[i * 2] = Math.max(0, Math.min(1, fm));
+    }
+    fold[i * 2 + 1] = noiseOff;
   }
   col.needsUpdate = true;
   aoAttr.needsUpdate = true;
+  geo.setAttribute('aFold', new THREE.Float32BufferAttribute(fold, 2));
 }
 
 // ---------------------------------------------------------------------------

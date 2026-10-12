@@ -5,7 +5,7 @@
 //   node tools/playtest.mjs [--url http://localhost:4399]
 
 import puppeteer from 'puppeteer-core';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -29,22 +29,53 @@ function check(name, cond, detail = '') {
   if (!cond) failures++;
 }
 
+// Kill the whole process tree. On Windows child.kill() terminates only the
+// top process and orphans anything beneath it with the port still bound.
+function killTree(child) {
+  if (!child || child.pid == null) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+  } else {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
 async function startPreview() {
   const port = 4300 + Math.floor(Math.random() * 400);
-  const child = spawn('npx', ['vite', 'preview', '--port', String(port), '--strictPort'], {
-    cwd: resolve(import.meta.dirname, '..'),
-    shell: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const url = await new Promise((res, rej) => {
-    const timer = setTimeout(() => rej(new Error('preview timeout')), 30000);
-    child.stdout.on('data', (d) => {
-      const m = String(d).match(/Local:\s+(http:\/\/[^\s]+)/);
-      if (m) { clearTimeout(timer); res(m[1].replace(/\/$/, '')); }
+  const root = resolve(import.meta.dirname, '..');
+  // vite's own bin under this node, no shell: the child IS the server.
+  const viteBin = resolve(root, 'node_modules/vite/bin/vite.js');
+  const previewArgs = ['preview', '--port', String(port), '--strictPort'];
+  const child = existsSync(viteBin)
+    ? spawn(process.execPath, [viteBin, ...previewArgs], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] })
+    : spawn('npx', ['vite', ...previewArgs], { cwd: root, shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let errText = '';
+  try {
+    const url = await new Promise((res, rej) => {
+      const timer = setTimeout(
+        () => rej(new Error(`preview did not print its Local: URL in 30s${errText ? `: ${errText.trim().slice(-300)}` : ''}`)),
+        30000
+      );
+      // vite 8 colours its banner (ANSI codes split "Local" from ":"); strip
+      // them and match on the accumulated text so a split chunk still matches.
+      let buf = '';
+      child.stdout.on('data', (d) => {
+        buf = (buf + String(d)).replace(/\x1b\[[0-9;]*m/g, '').slice(-4096);
+        const m = buf.match(/Local:\s+(http:\/\/[^\s]+)/);
+        if (m) { clearTimeout(timer); res(m[1].replace(/\/$/, '')); }
+      });
+      child.stderr.on('data', (d) => { errText = (errText + String(d)).slice(-2000); });
+      child.on('exit', (code) => { clearTimeout(timer); rej(new Error(`preview exited ${code}${errText ? `: ${errText.trim().slice(-300)}` : ''}`)); });
     });
-    child.on('exit', () => rej(new Error('preview died')));
-  });
-  return { url, kill: () => child.kill('SIGTERM') };
+    return { url, kill: () => killTree(child) };
+  } catch (err) {
+    killTree(child);
+    throw err;
+  }
 }
 
 async function main() {
@@ -65,7 +96,10 @@ async function main() {
   try {
     const page = await browser.newPage();
     page.on('pageerror', (e) => {
-      console.error('[pageerror]', e.message);
+      // The first stack frames name the module that threw; the message alone
+      // does not say whether it is a regression or another lane mid-edit.
+      const where = String(e.stack || '').split(/\r?\n/).slice(1, 4).map((l) => l.trim()).join(' | ');
+      console.error('[pageerror]', e.message, where ? `@ ${where}` : '');
       failures++;
     });
     await page.goto(`${base}/`, { waitUntil: 'load', timeout: 60000 });

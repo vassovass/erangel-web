@@ -110,6 +110,10 @@ export class Hud {
 
   private dmgT = 0;
   private flashT = 0;
+  /** Last opacity string written per wash, so unchanged frames write nothing. */
+  private washOp = new WeakMap<HTMLElement, string>();
+  /** Cached viewport height: reading innerHeight per frame can force layout. */
+  private viewH = window.innerHeight;
   private bloom = 0;
   private lowPulse = 0;
   private zonePulse = 0;
@@ -169,8 +173,14 @@ export class Hud {
            zone state used to be signalled by a stroked rectangle inset from
            every viewport edge; nothing in a shipped title puts a stroked shape
            within 8% of the frame border. */
-        #dmgvin { position: absolute; inset: 0; box-shadow: inset 0 0 170px rgba(196,54,43,0); }
-        #zonevin { position: absolute; inset: 0; opacity: 0;
+        /* Both washes animate OPACITY ONLY, on their own compositor layer
+           (will-change), so a frame of damage or zone exposure is a blend, not
+           a re-raster of the full-viewport HUD paint layer. The shadow is
+           authored once at peak alpha; visibility:hidden at zero leaves the
+           layer with nothing to draw, so the idle cost stays zero. */
+        #dmgvin { position: absolute; inset: 0; box-shadow: inset 0 0 170px rgba(196,54,43,0.42);
+                  opacity: 0; visibility: hidden; will-change: opacity; }
+        #zonevin { position: absolute; inset: 0; opacity: 0; visibility: hidden; will-change: opacity;
                    background: radial-gradient(ellipse 74% 74% at 50% 50%,
                      rgba(47,127,184,0) 42%, rgba(47,127,184,0.10) 62%,
                      rgba(47,127,184,0.34) 84%, rgba(47,127,184,0.60) 100%); }
@@ -495,6 +505,10 @@ export class Hud {
     root.insertBefore(this.reticle.canvas, $('compass'));
     root.insertBefore(this.reticle.hitCanvas, $('compass'));
 
+    window.addEventListener('resize', () => {
+      this.viewH = window.innerHeight;
+    });
+
     this.buildCompass();
     this.gateContrast();
     assertNoReservedNames();
@@ -661,8 +675,8 @@ export class Hud {
     this.demoMode = false;
     this.arcs.clear();
     this.reticle.clearHit();
-    this.vignette.style.boxShadow = 'inset 0 0 170px rgba(196,54,43,0)';
-    this.zoneVin.style.opacity = '0';
+    this.setWash(this.vignette, '0');
+    this.setWash(this.zoneVin, '0');
     this.zoneWarn.classList.remove('on');
 
     this.overlay.style.display = 'flex';
@@ -755,8 +769,10 @@ export class Hud {
     // ---- screen feedback ----
     if (this.dmgT > 0) {
       this.dmgT -= dt;
+      // The shadow is authored at 0.42 alpha; element opacity scales it, so
+      // a / 0.42 reproduces the old per-frame shadow alpha exactly.
       const a = Math.max(0, Math.min(0.42, this.dmgT * 0.7));
-      this.vignette.style.boxShadow = `inset 0 0 170px rgba(196,54,43,${a.toFixed(2)})`;
+      this.setWash(this.vignette, (a / 0.42).toFixed(2));
     }
     this.arcs.update(dt);
 
@@ -798,7 +814,9 @@ export class Hud {
       }
       if (z.phaseIndex !== this.lastPhase) {
         this.lastPhase = z.phaseIndex;
-        this.phaseEl.textContent = STR.phase(z.phaseIndex + 1);
+        // After the final close phaseIndex runs one past the table; the last
+        // phase stays on screen instead of a 'PHASE 7' that never existed.
+        this.phaseEl.textContent = STR.phase(z.finished ? z.phaseIndex : z.phaseIndex + 1);
         this.phaseMax = 1;
       }
       if (z.countdown > this.phaseMax) this.phaseMax = z.countdown;
@@ -817,7 +835,7 @@ export class Hud {
           if (outside !== this.lastWarn) {
             this.lastWarn = outside;
             this.zoneWarn.classList.toggle('on', outside);
-            if (!outside) this.zoneVin.style.opacity = '0';
+            if (!outside) this.setWash(this.zoneVin, '0');
           }
           if (outside) {
             this.zoneWarnHead.textContent = z.isShrinking ? STR.zoneShrinking : STR.zoneOutside;
@@ -825,7 +843,7 @@ export class Hud {
             this.zonePulse += dt * 5;
             const depth = Math.min(1, out / 90);
             const pulse = 0.55 + 0.28 * Math.sin(this.zonePulse);
-            this.zoneVin.style.opacity = ((0.45 + 0.55 * depth) * pulse).toFixed(3);
+            this.setWash(this.zoneVin, ((0.45 + 0.55 * depth) * pulse).toFixed(3));
           }
         }
       }
@@ -928,8 +946,19 @@ export class Hud {
     const spreadDeg =
       0.06 + this.bloom * 0.5 + moveFactor * 0.5 + hipPenalty * (0.5 + this.bloom * 0.4);
     const gap = Math.max(5, Math.min(40,
-      Math.tan((spreadDeg * Math.PI) / 180) * window.innerHeight / 2));
+      Math.tan((spreadDeg * Math.PI) / 180) * this.viewH / 2));
     this.reticle.setGap(gap);
+  }
+
+  /**
+   * Opacity-only write for a full-viewport wash. Skips unchanged values and
+   * hides the element at zero so its layer draws nothing while idle.
+   */
+  private setWash(el: HTMLElement, op: string): void {
+    if (this.washOp.get(el) === op) return;
+    this.washOp.set(el, op);
+    el.style.opacity = op;
+    el.style.visibility = Number(op) > 0 ? 'visible' : 'hidden';
   }
 
   /**
@@ -963,7 +992,7 @@ export class Hud {
     this.dmgT = 60;
     this.zoneWarn.classList.add('on');
     this.zoneWarnHead.textContent = STR.zoneShrinking;
-    this.zoneVin.style.opacity = '0.62';
+    this.setWash(this.zoneVin, '0.62');
     this.lastWarn = true;
     // A held frame with the player near spawn would show no zone bearing at
     // all; the capture has to show what the ribbon does when it matters.

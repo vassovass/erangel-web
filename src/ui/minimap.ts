@@ -93,6 +93,21 @@ export class Minimap {
   private full: HTMLCanvasElement;
   private fullWrap: HTMLElement;
   private fullVisible = false;
+  // ---- static-layer bakes (built once, blitted per frame) ----
+  /** Corner: terrain resample + grid + buildings, in WORLD space at corner scale. */
+  private cornerBake: HTMLCanvasElement | null = null;
+  /** Bake px from the corner bake's (0,0) to world (0,0); an integer. */
+  private cornerOrigin = 0;
+  /** Corner: the panel vignette, which sits over the zone and the player. */
+  private cornerVig: HTMLCanvasElement | null = null;
+  /** Tactical map: everything under the zone layer, and everything over it. */
+  private fullUnder: HTMLCanvasElement | null = null;
+  private fullOver: HTMLCanvasElement | null = null;
+  /** Footprint count the bakes were built from (-1 = never built). */
+  private bakedFootprints = -1;
+  /** Last DRAWN player px/yaw and zone state per panel; unchanged = no redraw. */
+  private cornerKey = new Float64Array(10).fill(NaN);
+  private fullKey = new Float64Array(10).fill(NaN);
   /** Named settlement clusters, computed lazily on the first tactical-map draw. */
   private places: Array<{ x: number; z: number; name: string }> | null = null;
 
@@ -202,6 +217,8 @@ export class Minimap {
   toggleFull(): void {
     this.fullVisible = !this.fullVisible;
     this.fullWrap.style.display = this.fullVisible ? 'flex' : 'none';
+    // Repaint on the first frame after opening.
+    this.fullKey.fill(NaN);
     // The tactical map owns the frame: the persistent HUD (this minimap
     // included) hides rather than sitting muted under the backdrop scrim.
     document.getElementById('hud')?.classList.toggle('mapopen', this.fullVisible);
@@ -720,63 +737,154 @@ export class Minimap {
 
   // ---- per-frame ---------------------------------------------------------
 
+  /**
+   * Static layers are baked ONCE into offscreen canvases (rebuilt only if the
+   * footprint list changes, which it does not after boot): per frame a panel
+   * is one blit, the zone layer, the player mark and a second blit, instead of
+   * a resample, every building, the grid, gradients and (tactical map) every
+   * label. Draw order and compositing are unchanged, so the result matches.
+   */
+  private ensureBakes(): void {
+    const count = worldInfo.footprints.length;
+    if (count === this.bakedFootprints) return;
+    this.bakedFootprints = count;
+    this.places = null;
+
+    // Corner, world space at the corner's px/m, with half a panel of margin
+    // beyond every map edge (the map is north-up, so half a panel covers it).
+    // About 1.5k px square: the one-off memory price of a per-frame blit.
+    const size = this.corner.width;
+    const scale = size / MAP_CSS;
+    const s = size / MAP_VIEW_M;
+    const half = MAP_SIZE / 2 + MAP_VIEW_M / 2 + 8;
+    const origin = Math.round(half * s);
+    const px = origin * 2;
+    const cb = this.cornerBake ?? document.createElement('canvas');
+    cb.width = cb.height = px;
+    const g = cb.getContext('2d')!;
+    g.fillStyle = '#15242c';
+    g.fillRect(0, 0, px, px);
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(this.world, origin - (MAP_SIZE / 2) * s, origin - (MAP_SIZE / 2) * s, MAP_SIZE * s, MAP_SIZE * s);
+    const v: View = { s, ox: origin, oy: origin };
+    this.grid(g, v, px, 0.10);
+    this.buildings(g, v, px, scale);
+    this.cornerBake = cb;
+    this.cornerOrigin = origin;
+
+    const cv = this.cornerVig ?? document.createElement('canvas');
+    cv.width = cv.height = size;
+    this.vignette(cv.getContext('2d')!, size);
+    this.cornerVig = cv;
+
+    // Tactical map: fixed view, so both layers bake in panel space.
+    const fs = FULL_RES / MAP_SIZE;
+    const fv: View = { s: fs, ox: FULL_RES / 2, oy: FULL_RES / 2 };
+    const fu = this.fullUnder ?? document.createElement('canvas');
+    fu.width = fu.height = FULL_RES;
+    const u = fu.getContext('2d')!;
+    u.imageSmoothingQuality = 'high';
+    u.drawImage(this.world, 0, 0, FULL_RES, FULL_RES);
+    this.grid(u, fv, FULL_RES, 0.1);
+    this.buildings(u, fv, FULL_RES, 1);
+    this.fullUnder = fu;
+
+    const fo = this.fullOver ?? document.createElement('canvas');
+    fo.width = fo.height = FULL_RES;
+    const o = fo.getContext('2d')!;
+    this.vignette(o, FULL_RES);
+    // Type LAST, over the vignette and the zone wash, so a label never has to
+    // fight a translucent region fill for its own contrast.
+    this.gridLabels(o, fv);
+    this.placeLabels(o, fv);
+    // Chrome last, so geometry can never overdraw the scale label.
+    this.northMark(o, FULL_RES, 26);
+    this.scaleBar(o, FULL_RES, fs, 2.0);
+    this.fullOver = fo;
+  }
+
+  /**
+   * True (and records the new state) when the panel needs a repaint: the
+   * player moved half a device pixel or turned half a degree, or the zone
+   * changed. A still player in a static zone costs nothing.
+   */
+  private changed(key: Float64Array, pxx: number, pxz: number, yaw: number, zone: ZoneController): boolean {
+    const zf = zone.finished ? 1 : 0;
+    if (
+      Math.abs(pxx - key[0]) < 0.5 &&
+      Math.abs(pxz - key[1]) < 0.5 &&
+      Math.abs(yaw - key[2]) < 0.0087 &&
+      key[3] === zone.center.x &&
+      key[4] === zone.center.z &&
+      key[5] === zone.radius &&
+      key[6] === zone.targetCenter.x &&
+      key[7] === zone.targetCenter.z &&
+      key[8] === zone.targetRadius &&
+      key[9] === zf
+    ) {
+      return false;
+    }
+    key[0] = pxx;
+    key[1] = pxz;
+    key[2] = yaw;
+    key[3] = zone.center.x;
+    key[4] = zone.center.z;
+    key[5] = zone.radius;
+    key[6] = zone.targetCenter.x;
+    key[7] = zone.targetCenter.z;
+    key[8] = zone.targetRadius;
+    key[9] = zf;
+    return true;
+  }
+
   update(player: PlayerController, zone: ZoneController): void {
-    const c = this.corner.getContext('2d')!;
+    this.ensureBakes();
     const size = this.corner.width;
     const scale = size / MAP_CSS; // device px per CSS px
     const s = size / MAP_VIEW_M; // device px per metre
-    const v: View = {
-      s,
-      ox: size / 2 - player.position.x * s,
-      oy: size / 2 - player.position.z * s,
-    };
-    const srcSize = (MAP_VIEW_M / MAP_SIZE) * BAKE_RES;
-    const wx = (player.position.x / MAP_SIZE + 0.5) * BAKE_RES;
-    const wz = (player.position.z / MAP_SIZE + 0.5) * BAKE_RES;
 
-    // ONE clipped pass for all map content. Nothing drawn here can reach the
-    // panel chrome, and no subpath survives into the next frame.
-    c.save();
-    c.beginPath();
-    c.rect(0, 0, size, size);
-    c.clip();
-    c.setLineDash([]);
-    c.fillStyle = '#15242c';
-    c.fillRect(0, 0, size, size);
-    c.imageSmoothingQuality = 'high';
-    c.drawImage(this.world, wx - srcSize / 2, wz - srcSize / 2, srcSize, srcSize, 0, 0, size, size);
-    this.grid(c, v, size, 0.10);
-    this.buildings(c, v, size, scale);
-    this.zoneGeometry(c, zone, v, size, 2 * scale, scale);
-    this.playerMark(c, v, player, 8 * scale, 0.4 * MAP_CSS * scale);
-    this.vignette(c, size);
-    c.restore();
+    if (this.changed(this.cornerKey, player.position.x * s, player.position.z * s, player.yaw, zone)) {
+      const c = this.corner.getContext('2d')!;
+      // Whole device pixels into the bake, so the baked 1px grid stays crisp;
+      // the view is derived from the SAME rounded offset so the zone and the
+      // player register exactly on the baked terrain.
+      const origin = this.cornerOrigin;
+      const sx = Math.round(origin - (size / 2 - player.position.x * s));
+      const sy = Math.round(origin - (size / 2 - player.position.z * s));
+      const v: View = { s, ox: origin - sx, oy: origin - sy };
+
+      // ONE clipped pass for all map content. Nothing drawn here can reach the
+      // panel chrome, and no subpath survives into the next frame.
+      c.save();
+      c.beginPath();
+      c.rect(0, 0, size, size);
+      c.clip();
+      c.setLineDash([]);
+      c.fillStyle = '#15242c';
+      c.fillRect(0, 0, size, size);
+      c.drawImage(this.cornerBake!, sx, sy, size, size, 0, 0, size, size);
+      this.zoneGeometry(c, zone, v, size, 2 * scale, scale);
+      this.playerMark(c, v, player, 8 * scale, 0.4 * MAP_CSS * scale);
+      c.drawImage(this.cornerVig!, 0, 0);
+      c.restore();
+    }
 
     if (!this.fullVisible) return;
 
-    const f = this.full.getContext('2d')!;
     const fs = FULL_RES / MAP_SIZE;
+    if (!this.changed(this.fullKey, player.position.x * fs, player.position.z * fs, player.yaw, zone)) return;
+    const f = this.full.getContext('2d')!;
     const fv: View = { s: fs, ox: FULL_RES / 2, oy: FULL_RES / 2 };
     f.save();
     f.beginPath();
     f.rect(0, 0, FULL_RES, FULL_RES);
     f.clip();
     f.setLineDash([]);
-    f.imageSmoothingQuality = 'high';
-    f.drawImage(this.world, 0, 0, FULL_RES, FULL_RES);
-    this.grid(f, fv, FULL_RES, 0.1);
-    this.buildings(f, fv, FULL_RES, 1);
+    f.drawImage(this.fullUnder!, 0, 0);
     this.zoneGeometry(f, zone, fv, FULL_RES, 2.4, 1.2);
     this.playerMark(f, fv, player, 11, 58);
-    this.vignette(f, FULL_RES);
-    // Type LAST, over the vignette and the zone wash, so a label never has to
-    // fight a translucent region fill for its own contrast.
-    this.gridLabels(f, fv);
-    this.placeLabels(f, fv);
+    f.drawImage(this.fullOver!, 0, 0);
     f.restore();
-    // Chrome last, so geometry can never overdraw the scale label.
-    this.northMark(f, FULL_RES, 26);
-    this.scaleBar(f, FULL_RES, fs, 2.0);
   }
 
   /**

@@ -28,6 +28,7 @@
       import { PostPipeline } from '../post/pipeline.ts';
       import {
         buildCharacter, poseCharacter, contactReport, auditValueLadder, clothSigma,
+        holdWeldReport,
       } from './charactergen.ts';
 
       const app = document.getElementById('app');
@@ -351,6 +352,12 @@
         const bad = auditValueLadder(seeds);
         return { seeds: seeds.length, violations: bad.slice(0, 12), count: bad.length };
       };
+
+      // ---- gate 2e: wrist-palm gap -----------------------------------------
+      // Palm centre against the forearm loft's wrist ring, in bind space. The
+      // hands are rigid on farmL/farmR, so this holds for every LINE pose and
+      // aim yaw; a gap over 3cm is a bare forearm stump with a floating glove.
+      window.__WELD__ = () => holdWeldReport();
 
       // ---- gate 2d: albedo variance ---------------------------------------
       // A garment carrying one flat hue with only +/-11% noise has no pattern

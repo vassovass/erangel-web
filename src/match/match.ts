@@ -6,9 +6,11 @@ import { losClear } from '../ai/los';
 import { ExternalCombatant, PLAYER_CID, type ZoneInfo } from '../ai/types';
 import type { SkillTier } from '../ai/profiles';
 import { hash2 } from '../gen/noise';
-import type { Heightfield } from '../gen/terraingen';
+import { terrainSurfaceY, type Heightfield } from '../gen/terraingen';
+import { headCentre } from '../gen/charactergen';
 import type { PhysicsWorld } from '../player/physics';
 import type { Ballistics } from '../weapons/ballistics';
+import { ZONE_MULT, zoneForHit } from '../weapons/wpn-damage';
 import type { PlayerController } from '../player/controller';
 import type { Health } from '../player/health';
 import type { AudioSystem } from '../gen/audiogen';
@@ -19,6 +21,19 @@ import { LootField, type LootItem } from './loot';
 export type MatchState = 'playing' | 'won' | 'dead';
 
 const BOT_COUNT = 15;
+/** Player hitbox top above the eyes (crown of the head). */
+const PLAYER_CROWN = 0.1;
+
+// Mirrors core/engine.ts (not exported there): the render-time fraction of a
+// fixed step is rebuilt here because main.ts passes match.update only `dt`.
+const FIXED_DT = 1 / 60;
+const MAX_STEPS = 5;
+
+const _projScreen = new THREE.Matrix4();
+const _frustum = new THREE.Frustum();
+const _sphereProbe = new THREE.Sphere();
+const _sunDir = new THREE.Vector3();
+const _playerHead = new THREE.Vector3();
 
 export interface KillEvent {
   text: string;
@@ -46,6 +61,8 @@ export class Match {
   onStateChange: ((s: MatchState) => void) | null = null;
 
   private playerCapsuleId: number;
+  /** The scene's sun, looked up on the first update (undefined = not yet). */
+  private sunLight: THREE.DirectionalLight | null | undefined = undefined;
   private playerCombatant: ExternalCombatant;
   private shots = new ShotRegistry();
   private zoneInfo: ZoneInfo;
@@ -56,6 +73,9 @@ export class Match {
   private simPaused = false;
   private playerActive = true;
   private playerDeathReported = false;
+  /** Engine accumulator mirror (fixed steps subtract, frames add). */
+  private renderAcc = 0;
+  private stepsThisFrame = 0;
   private stats: MatchStats = {
     botShots: 0,
     botHitsOnBots: 0,
@@ -88,7 +108,7 @@ export class Match {
     this.loot = new LootField(hf, lootSpots);
     scene.add(this.loot.group);
 
-    this.playerCapsuleId = physics.addCapsule(player.position, 0.38, 1.75, 'player');
+    this.playerCapsuleId = physics.addCapsule(player.position, 0.38, player.eyeHeight + PLAYER_CROWN, 'player');
     this.playerCombatant = new ExternalCombatant(PLAYER_CID, this.playerCapsuleId, 'You', true);
     this.playerCombatant.sync(player.position, true, playerHealth.hp, 0);
 
@@ -113,8 +133,12 @@ export class Match {
           120
         );
         // Everyone in earshot gets a bearing. This is the only channel by
-        // which one bot learns another exists without seeing it.
-        this.director.broadcastShot(from, shooter.cid);
+        // which one bot learns another exists without seeing it. Broadcast at
+        // the shooter's FEET: `from` is the muzzle eye, and every other memory
+        // position (lastSeenPos, attackerPos, a heard player) is a foot
+        // position. Cover selection adds its own eye height on top, so an eye
+        // here tested cover against a phantom head ~3 m up.
+        this.director.broadcastShot(shooter.pos, shooter.cid);
       },
       onLoot: () => {},
     });
@@ -156,6 +180,9 @@ export class Match {
     const raw = this.ballistics.fire.bind(this.ballistics);
     this.ballistics.fire = (origin, dir, speed, damage, owner = -1) => {
       this.shots.register(owner, origin, dir);
+      // The player's shots are as loud to perception as a bot's: without this
+      // lastFiredT stayed at -99 and the "just fired" priority never applied.
+      if (owner === this.playerCapsuleId) this.playerCombatant.noteFired(this.director.time);
       raw(origin, dir, speed, damage, owner);
     };
   }
@@ -169,6 +196,42 @@ export class Match {
   private installDamageRouter(): void {
     const prevTargetHit = this.ballistics.onTargetHit;
     this.ballistics.onTargetHit = (bh) => {
+      // xint audit2: the wpn-damage bands are heights on a STANDING body. A
+      // crouched target's aim point (chestOf, 0.67 m for the player) sits under
+      // abdomenY, so every round scored 'leg'. Rescale the impact height by
+      // standing eye / current eye before banding, and rewrite damage, zone
+      // and multiplier together BEFORE the wrapped handler sees them so hit
+      // feedback reads the same zone the damage used. Identity when standing.
+      if (!bh.headshot && bh.hit.kind === 'capsule') {
+        const t = bh.hit.tag;
+        let stand = 0;
+        let eye = 0;
+        if (t === 'player') {
+          stand = 1.68;
+          eye = this.playerCombatant.eyeHeight;
+        } else if (t.startsWith('bot:')) {
+          const b = this.bots[parseInt(t.slice(4), 10)];
+          if (b) {
+            stand = b.standingEyeHeight;
+            eye = b.eyeHeight;
+          }
+        }
+        // Band from the struck capsule's own feet, not the terrain under the
+        // hit: on a building floor the feet sit above hf.height and every
+        // round scored a zone too high (int-01). Crouch still rescales.
+        const p = bh.hit.point;
+        const foot = this.physics.capsuleFootY(bh.hit.id) ?? this.hf.height(p.x, p.z);
+        const crouchScale = stand > 0 && eye > 0 && eye < stand - 1e-3 ? stand / eye : 1;
+        if (stand > 0 && eye > 0) {
+          const zone = zoneForHit(false, (p.y - foot) * crouchScale);
+          if (zone !== bh.zone && bh.zoneMult > 0) {
+            const mult = ZONE_MULT[zone];
+            bh.damage = (bh.damage / bh.zoneMult) * mult;
+            bh.zone = zone;
+            bh.zoneMult = mult;
+          }
+        }
+      }
       prevTargetHit?.(bh);
       const headshot = bh.hit.tag.startsWith('head:');
       const tag = bh.hit.tag.replace('head:', '');
@@ -267,6 +330,8 @@ export class Match {
   }
 
   fixedUpdate(dt: number): void {
+    this.renderAcc -= dt;
+    this.stepsThisFrame++;
     if (this.state !== 'playing' || this.simPaused) return;
 
     // Win detection must not depend on which code path killed the last bot.
@@ -276,15 +341,21 @@ export class Match {
     this.wall.set(this.zone.center, this.zone.radius);
     this.syncZoneInfo();
 
-    // Player capsule + combatant record. Eye height is measured rather than
-    // assumed so crouching and leaning change what a bot can see of you.
+    // Player capsule + combatant record. Eye height is the controller's
+    // SIMULATION value (crouch blend included), not the camera: the camera is
+    // interpolated between steps and carries bob and landing dip. The hitbox
+    // follows the stance, so a crouched player no longer wears a 0.6 m phantom
+    // capsule above the head.
     const alive = !this.playerHealth.dead && this.playerActive;
-    this.physics.updateCapsule(this.playerCapsuleId, this.player.position, alive);
-    this.playerCombatant.eyeHeight = THREE.MathUtils.clamp(
-      this.camera.position.y - this.player.position.y,
-      0.9,
-      1.9
-    );
+    const eye = THREE.MathUtils.clamp(this.player.eyeHeight, 0.9, 1.9);
+    this.physics.updateCapsule(this.playerCapsuleId, this.player.position, alive, eye + PLAYER_CROWN);
+    // Review-1 blocker: the player gets the drawn-head rule too. With the
+    // legacy top sphere a crouched capsule (h 1.15) had a 6 cm hole between
+    // the body band (ends at h - r = 0.77) and the sphere (starts at 0.83),
+    // right where bots aimed. Head just below the eye, r 0.12; the band then
+    // runs into the sphere and the neck sphere closes the rest.
+    this.physics.setCapsuleHead(this.playerCapsuleId, _playerHead.set(0, eye - 0.03, 0), 0.12);
+    this.playerCombatant.eyeHeight = eye;
     this.playerCombatant.sync(this.player.position, alive, this.playerHealth.hp, dt);
 
     this.director.fixedUpdate(dt, this.camera.position);
@@ -320,6 +391,29 @@ export class Match {
   update(dt: number): void {
     this.wall.update(dt);
     this.loot.update(dt);
+    // Engine alpha, rebuilt: the engine drops its accumulator when it hits
+    // MAX_STEPS, so the mirror does too.
+    this.renderAcc += dt;
+    if (this.stepsThisFrame >= MAX_STEPS || this.renderAcc < 0) this.renderAcc = 0;
+    if (this.renderAcc > FIXED_DT) this.renderAcc = FIXED_DT;
+    this.stepsThisFrame = 0;
+    const alpha = this.renderAcc / FIXED_DT;
+    // Sun direction for the bots' shadow-in-view test (sim-c2 audit). The sun
+    // is a DirectionalLight parented to the scene; found once, read per frame.
+    if (this.sunLight === undefined) {
+      this.sunLight =
+        (this.scene.children.find((o) => (o as THREE.DirectionalLight).isDirectionalLight) as
+          | THREE.DirectionalLight
+          | undefined) ?? null;
+    }
+    if (this.sunLight) {
+      Bot.sunDir = _sunDir.subVectors(this.sunLight.position, this.sunLight.target.position).normalize();
+    }
+    // Bot posing, once per rendered frame (it used to run per sim step).
+    this.camera.updateMatrixWorld();
+    _projScreen.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    _frustum.setFromProjectionMatrix(_projScreen);
+    this.director.present(this.camera.position, _frustum, alpha);
   }
 
   // --- AI test harness ------------------------------------------------------
@@ -454,6 +548,12 @@ export class Match {
           target: b.targetId,
           enabled: b.simEnabled,
           pos: [Math.round(b.pos.x), Math.round(b.pos.z)],
+          // Rendered root minus sim foot position (presentation check).
+          rootOff: [
+            Math.round((b.rig.root.position.x - b.pos.x) * 1000) / 1000,
+            Math.round((b.rig.root.position.y - b.pos.y) * 1000) / 1000,
+            Math.round((b.rig.root.position.z - b.pos.z) * 1000) / 1000,
+          ],
         })),
       }),
 
@@ -800,6 +900,265 @@ export class Match {
           ray200Us: Math.round(ray200Us * 100) / 100,
           moveCapsuleUs: Math.round(moveUs * 100) / 100,
           acc,
+        };
+      },
+
+      /**
+       * Per-render-frame presentation cost with `near` bots walking 15-36 m in
+       * front of the camera: heightfield samples and ms spent in
+       * BotDirector.present, plus how far each visible grounded rig root sits
+       * from the rendered ground plane (terrainSurfaceY) at its position.
+       */
+      presentProbe: (n = 180, near = 12) => {
+        const cam = this.camera.position;
+        const fwd = new THREE.Vector3();
+        this.camera.getWorldDirection(fwd);
+        fwd.y = 0;
+        fwd.normalize();
+        let staged = 0;
+        for (let k = 0; k < this.bots.length * 3 && staged < near; k++) {
+          const b = this.bots[staged];
+          if (!b) break;
+          const ang = ((k % near) / near - 0.5) * 0.8;
+          const dist = 15 + (k % 4) * 7;
+          const dx = fwd.x * Math.cos(ang) - fwd.z * Math.sin(ang);
+          const dz = fwd.x * Math.sin(ang) + fwd.z * Math.cos(ang);
+          const x = cam.x + dx * dist;
+          const z = cam.z + dz * dist;
+          if (!this.hf.walkable(x, z)) continue;
+          b.setSimEnabled(true);
+          b.resetTo(new THREE.Vector3(x, this.hf.height(x, z), z), Math.atan2(dx, dz) + 1.2, b.hp > 0 ? b.hp : 100);
+          staged++;
+        }
+        const hf = this.hf as unknown as { height: (x: number, z: number) => number };
+        const raw = hf.height;
+        let calls = 0;
+        let counting = false;
+        hf.height = function (this: unknown, x: number, z: number) {
+          if (counting) calls++;
+          return raw.call(this, x, z);
+        };
+        let ms = 0;
+        // Plane check (sim-c2 audit): every visible live bot whose SIM body is
+        // within 5 cm of the analytic ground, whatever its onTerrain flag says
+        // (the flag gates the snap, so filtering on it hid exactly the
+        // hovering bots), on every frame, at render alpha 1 AND 0.5.
+        let checked = 0;
+        let over1cm = 0;
+        let worstDy = 0;
+        let moving = 0;
+        try {
+          for (let i = 0; i < n; i++) {
+            this.simStep(1 / 60);
+            this.camera.updateMatrixWorld();
+            _projScreen.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+            _frustum.setFromProjectionMatrix(_projScreen);
+            const k = i % 2 === 1 ? 0.5 : 1;
+            counting = true;
+            const t0 = performance.now();
+            this.director.present(cam, _frustum, k);
+            ms += performance.now() - t0;
+            counting = false;
+            for (let j = 0; j < staged; j++) {
+              const b = this.bots[j];
+              if (b.state === 'dead') continue;
+              if (b.pos.y - raw.call(this.hf, b.pos.x, b.pos.z) > 0.05) continue;
+              const r = b.rig.root.position;
+              _sphereProbe.center.set(r.x, r.y + 0.9, r.z);
+              _sphereProbe.radius = 1.4;
+              if (!_frustum.intersectsSphere(_sphereProbe)) continue;
+              checked++;
+              const dy = Math.abs(r.y - terrainSurfaceY(this.hf, r.x, r.z));
+              if (dy > 0.01) over1cm++;
+              if (dy > worstDy) worstDy = dy;
+            }
+          }
+        } finally {
+          delete (hf as { height?: unknown }).height;
+        }
+        for (let i = 0; i < staged; i++) {
+          const b = this.bots[i];
+          if (b.state !== 'dead' && b.speed01 > 0) moving++;
+        }
+        return {
+          staged,
+          moving,
+          samplesPerFrame: Math.round((calls / n) * 100) / 100,
+          msPerFrame: Math.round((ms / n) * 1000) / 1000,
+          checked,
+          over1cmShare: checked ? Math.round((over1cm / checked) * 10000) / 10000 : 0,
+          worstPlaneDy: Math.round(worstDy * 10000) / 10000,
+        };
+      },
+
+      /**
+       * Headshot volume vs the RENDERED head (xint, char-m1). Stages `near`
+       * standing bots 12-30 m ahead, poses them, then casts three rays from
+       * the camera at each visible bot: at its drawn head centre, 9 cm above it
+       * (crown/helmet) and 17 cm below it (neck/collar). The head sphere must
+       * take the first two and the body the third; the legacy sphere (foot +
+       * 1.56 for every seed) scored the neck as a headshot and the crown of a
+       * tall seed as a miss. `crouch` stages crouched bots instead.
+       */
+      /**
+       * xint c2 (review-1 blocker): where do bot rounds land on the PLAYER
+       * capsule? Rebuilds the player's hit volume exactly as fixedUpdate does
+       * for a standing (eye 1.68) and a crouched (eye 1.05) stance, parked
+       * 60 m up so terrain and boxes cannot interfere, then fires rays from
+       * 20 m at 0/15/30/45 degrees above, 8 azimuths, at chestOf with a
+       * deterministic +/-8 cm cone (firecontrol-style). Counts head / body /
+       * clean pass-through. The next fixedUpdate restores the real capsule.
+       */
+      playerHitProbe: () => {
+        const base = this.player.position.clone().add(new THREE.Vector3(0, 60, 0));
+        const out: Record<string, { head: number; body: number; miss: number; n: number }> = {};
+        const dir = new THREE.Vector3();
+        const o = new THREE.Vector3();
+        const tgt = new THREE.Vector3();
+        let seed = 12345;
+        const rnd = (): number => {
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          return seed / 4294967296 - 0.5;
+        };
+        for (const [name, eye] of [['standing', 1.68], ['crouched', 1.05]] as const) {
+          this.physics.updateCapsule(this.playerCapsuleId, base, true, eye + PLAYER_CROWN);
+          this.physics.setCapsuleHead(this.playerCapsuleId, _playerHead.set(0, eye - 0.03, 0), 0.12);
+          const row = { head: 0, body: 0, miss: 0, n: 0 };
+          const chestY = base.y + Math.max(0.3, eye - 0.38);
+          for (const elevDeg of [0, 15, 30, 45]) {
+            const el = (elevDeg * Math.PI) / 180;
+            for (let az = 0; az < 8; az++) {
+              const a = (az / 8) * Math.PI * 2;
+              for (let k = 0; k < 16; k++) {
+                tgt.set(base.x + rnd() * 0.16, chestY + rnd() * 0.16, base.z + rnd() * 0.16);
+                o.set(
+                  base.x + Math.cos(a) * Math.cos(el) * 20,
+                  chestY + Math.sin(el) * 20,
+                  base.z + Math.sin(a) * Math.cos(el) * 20
+                );
+                dir.subVectors(tgt, o);
+                const d = dir.length();
+                dir.multiplyScalar(1 / d);
+                const hit = this.physics.raycast(o, dir, d + 3);
+                row.n++;
+                if (hit && hit.tag === 'head:player') row.head++;
+                else if (hit && hit.tag === 'player') row.body++;
+                else row.miss++;
+              }
+            }
+          }
+          out[name] = row;
+        }
+        return out;
+      },
+      headProbe: (near = 8, crouch = false) => {
+        const cam = this.camera.position;
+        const fwd = new THREE.Vector3();
+        this.camera.getWorldDirection(fwd);
+        fwd.y = 0;
+        fwd.normalize();
+        const staged: Bot[] = [];
+        for (let k = 0; k < this.bots.length * 3 && staged.length < near; k++) {
+          const b = this.bots[staged.length];
+          if (!b) break;
+          const ang = ((k % near) / near - 0.5) * 0.7;
+          const dist = 12 + (k % 4) * 6;
+          const dx = fwd.x * Math.cos(ang) - fwd.z * Math.sin(ang);
+          const dz = fwd.x * Math.sin(ang) + fwd.z * Math.cos(ang);
+          const x = cam.x + dx * dist;
+          const z = cam.z + dz * dist;
+          if (!this.hf.walkable(x, z)) continue;
+          b.setSimEnabled(true);
+          b.resetTo(new THREE.Vector3(x, this.hf.height(x, z), z), Math.atan2(-dx, -dz), 100);
+          b.setSimEnabled(false);
+          staged.push(b);
+        }
+        for (const b of staged) b.forceCrouchForProbe(crouch ? 1 : 0);
+        this.camera.updateMatrixWorld();
+        _projScreen.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+        _frustum.setFromProjectionMatrix(_projScreen);
+        this.director.present(cam, _frustum, 1);
+        const head = new THREE.Vector3();
+        const dir = new THREE.Vector3();
+        const cast = (target: THREE.Vector3): string => {
+          dir.subVectors(target, cam);
+          const d = dir.length();
+          dir.multiplyScalar(1 / d);
+          const hit = this.physics.raycast(cam, dir, d + 2, this.playerCapsuleId);
+          return hit ? hit.tag : 'miss';
+        };
+        let checked = 0;
+        let headOk = 0;
+        let crownOk = 0;
+        let neckOk = 0;
+        let jawClear = 0;
+        const side = new THREE.Vector3();
+        const rows: Array<{ id: string; scale: number; headY: number; centre: string; crown: string; neck: string; jaw: string }> = [];
+        const skipped: string[] = [];
+        for (const b of staged) {
+          const r = b.rig.root;
+          _sphereProbe.center.set(r.position.x, r.position.y + 0.9, r.position.z);
+          _sphereProbe.radius = 1.4;
+          if (!_frustum.intersectsSphere(_sphereProbe)) {
+            skipped.push(`bot:${b.cid - 1} culled`);
+            continue;
+          }
+          r.updateMatrixWorld(true);
+          r.localToWorld(headCentre(b.rig, head));
+          const tag = `bot:${b.cid - 1}`;
+          const c = cast(head);
+          const cr = cast(head.clone().add(new THREE.Vector3(0, 0.09 * b.rig.mesh.scale.y, 0)));
+          const nk = cast(head.clone().add(new THREE.Vector3(0, -0.17 * b.rig.mesh.scale.y, 0)));
+          // Only count bots the camera actually sees at all three points.
+          const mine = (t: string): boolean => t === tag || t === `head:${tag}`;
+          if (!mine(c) || !mine(cr) || !mine(nk)) {
+            skipped.push(`${tag} occluded: ${c} / ${cr} / ${nk} cam ${cam.x.toFixed(1)},${cam.y.toFixed(1)},${cam.z.toFixed(1)} head ${head.x.toFixed(1)},${head.y.toFixed(2)},${head.z.toFixed(1)} feet ${b.pos.y.toFixed(2)}`);
+            continue;
+          }
+          checked++;
+          if (c === `head:${tag}`) headOk++;
+          if (cr === `head:${tag}`) crownOk++;
+          if (nk === tag) neckOk++;
+          // Review-1: rays 0.25 m beside the jaw are air, not chest.
+          side.subVectors(head, cam).setY(0).normalize();
+          side.set(-side.z, 0, side.x).multiplyScalar(0.25 * b.rig.mesh.scale.y);
+          const jy = -0.06 * b.rig.mesh.scale.y;
+          const jl = cast(head.clone().add(side).setY(head.y + jy));
+          const jr = cast(head.clone().sub(side).setY(head.y + jy));
+          if (!mine(jl) && !mine(jr)) jawClear++;
+          rows.push({ id: tag, scale: +b.rig.mesh.scale.y.toFixed(3), headY: +(head.y - b.pos.y).toFixed(3), centre: c, crown: cr, neck: nk, jaw: jl + ' / ' + jr });
+        }
+        for (const b of staged) b.setSimEnabled(true);
+        return { staged: staged.length, checked, headOk, crownOk, neckOk, jawClear, rows, skipped };
+      },
+
+      /**
+       * One bot fires through the REAL onShoot event path and a second bot 20 m
+       * away hears it. Returns where the listener stored the sound relative to
+       * the shooter's feet: it must be the feet, like every other memory.
+       */
+      heardProbe: () => {
+        const a = this.bots[0];
+        const b = this.bots[1];
+        const cam = this.camera.position;
+        let ax = cam.x + 10;
+        let az = cam.z;
+        for (let k = 0; k < 40 && !(this.hf.walkable(ax, az) && this.hf.walkable(ax + 20, az)); k++) {
+          ax += 7;
+          az += 5;
+        }
+        a.setSimEnabled(true);
+        b.setSimEnabled(true);
+        a.resetTo(new THREE.Vector3(ax, this.hf.height(ax, az), az), 0);
+        b.resetTo(new THREE.Vector3(ax + 20, this.hf.height(ax + 20, az), az), 0);
+        const eye = new THREE.Vector3(a.pos.x, a.pos.y + a.eyeHeight, a.pos.z);
+        this.director.context.events.onShoot(a, eye, new THREE.Vector3(1, 0, 0), 0);
+        const m = b.perception.memory.get(a.cid);
+        return {
+          heard: !!m,
+          heardY: m ? Math.round(m.heardPos.y * 1000) / 1000 : null,
+          shooterFeetY: Math.round(a.pos.y * 1000) / 1000,
+          shooterEyeY: Math.round(eye.y * 1000) / 1000,
         };
       },
 

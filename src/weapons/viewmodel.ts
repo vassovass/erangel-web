@@ -3,14 +3,15 @@ import type { System } from '../core/engine';
 import type { TextureFactory } from '../gen/texgen';
 import type { PlayerController } from '../player/controller';
 import type { Weapon } from './weapon';
-import { gunMetalRecipe, gunWoodRecipe, gunGloveRecipe, applyViewmodelSurface } from './materials';
+import { gunMetalRecipe, gunWoodRecipe, gunGloveRecipe, gunSleeveRecipe, applyViewmodelSurface } from './materials';
 import { buildAkm, BORE_Y, MUZZLE_Z } from './vm-akm';
 import { buildHands } from './vm-hands';
 import { bakeVertexAO } from './vm-ao';
 import { vmLink } from './vm-link';
 
 // Procedural AKM viewmodel. Geometry lives in vm-akm.ts / vm-hands.ts /
-// vm-geometry.ts and merges into exactly three draw calls (metal, wood, glove).
+// vm-geometry.ts and merges into exactly four draw calls (metal, wood, glove,
+// sleeve).
 //
 // POSE FRAME: the model is authored in sight-line space — the rear sight notch
 // is the origin and y = 0 is the line of sight — so the ADS pose is literally
@@ -37,16 +38,21 @@ import { vmLink } from './vm-link';
 //
 //   * Depth. World foliage grows through the shooter's own weapon: grass right
 //     at the camera is physically nearer than the handguard, so it composited
-//     over the gun. The rig therefore draws LAST in the frame (transparent
-//     queue, renderOrder 5000+) inside a squeezed depth window,
+//     over the gun. The rig therefore draws inside a squeezed depth window,
 //     gl.depthRange(0, VM_DEPTH_RANGE_MAX): its own depth lands in the first
 //     2% of the buffer, so it wins the depth test against anything further
 //     than ~8 cm from the lens and still self-occludes correctly, while the
 //     world's depth stays intact behind it for the depth-reading post effects
 //     (post/ao.ts). It used to clear the depth buffer instead, which blinded
-//     those effects whenever a weapon was on screen. The muzzle flash draws
-//     before the rig, which is why the front sight and brake cut real
-//     silhouettes into the flash instead of the flash painting over the gun.
+//     those effects whenever a weapon was on screen.
+//
+//     OVERNIGHT (review wpn-6): the rig now draws FIRST, in the OPAQUE queue
+//     (renderOrder -1e6). The depth band alone guarantees it wins against
+//     anything beyond ~8 cm, so last-draw order bought nothing, while drawing
+//     it last meant every world fragment under the gun and hands was fully
+//     shaded and then overwritten. Drawn first, the band lets early-Z reject
+//     them. Every flash layer depth-tests, so the brake and front sight still
+//     cut real silhouettes into the flash.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -91,10 +97,13 @@ const WORLD_ADS_FOV_SCALE = 0.62;
  * the weapon and passes it through untouched.
  */
 export const VM_DEPTH_RANGE_MAX = 0.02;
-const RENDER_ORDER = 5000;
+const RENDER_ORDER = -1e6;
+const DEG = Math.PI / 180;
 
 const ZERO = new THREE.Vector3(0, 0, 0);
 const _q = new THREE.Quaternion();
+const _mv = new THREE.Vector3();
+const _sd = new THREE.Vector3();
 
 export class Viewmodel implements System {
   readonly rig = new THREE.Group();      // attached to camera
@@ -127,6 +136,12 @@ export class Viewmodel implements System {
   private captureBaseFov = 0;
   /** Shared with all three rig materials — see VmSurfaceOpts.keyScale. */
   private keyScale: THREE.IUniform<number> = { value: 1 };
+  /** Shared muzzle-flash light (view-space xyz, strength w) — see VmSurfaceOpts.flash. */
+  private flash: THREE.IUniform<THREE.Vector4> = { value: new THREE.Vector4(0, 0, -0.5, 0) };
+  /** Scene-sun visibility (body shadow) — see VmSurfaceOpts.sunVis. */
+  private sunVis: THREE.IUniform<number> = { value: 1 };
+  /** The scene's sun, found once on the first rig draw. */
+  private sun: THREE.DirectionalLight | null = null;
 
   constructor(
     private camera: THREE.PerspectiveCamera,
@@ -139,9 +154,10 @@ export class Viewmodel implements System {
     // angles the specular term runs to f90 = 1 regardless of how dark the base
     // is, so a gun lit by a bright sky probe turns into white chrome. Roughness,
     // probe intensity and the roughness-aware horizon term are the brakes.
-    const metal = factory.standard(gunMetalRecipe, { envMapIntensity: 0.85 });
+    const metal = factory.standard(gunMetalRecipe, { envMapIntensity: 0.62 });
     const wood = factory.standard(gunWoodRecipe, { envMapIntensity: 0.6 });
-    const glove = factory.standard(gunGloveRecipe, { envMapIntensity: 0.5 });
+    const glove = factory.standard(gunGloveRecipe, { envMapIntensity: 0.4 });
+    const sleeve = factory.standard(gunSleeveRecipe, { envMapIntensity: 0.3 });
     // Worn metal edges polish up; worn wood edges only dull the lacquer.
     // rigSpecular is cut hard across the board (metal 0.85 -> 0.22, wood
     // 0.30 -> 0.05, glove 0.12 -> 0.05). The rig's specular lobe was reaching
@@ -154,11 +170,21 @@ export class Viewmodel implements System {
       rimColor: 0x9ab6d4,
       rimStrength: 0.1,
       wearRough: 0.28,
-      grazeKnee: 0.22,
-      grazeFloor: 0.46,
-      rigStrength: 1,
+      // Knee 0.22 -> 0.42, floor 0.46 -> 0.32: in ADS the dust cover is seen at
+      // N.V ~0.1-0.2, which the old knee treated as fully lit, so the grazing
+      // sky reflection rendered the receiver top as pale grey plastic (c1).
+      grazeKnee: 0.42,
+      // 0.32 -> 0.18 (review 1): the grazing sky reflection still read as
+      // pale tan on the ADS dust cover.
+      grazeFloor: 0.18,
+      // 1 -> 0.62 with the dielectric re-author (wpn-1): the finish now keeps
+      // its diffuse term, and at full rig strength the up-facing dust cover in
+      // ADS rendered pale grey (c1 capture). The flash-ducked hip frame hid it.
+      rigStrength: 0.62,
       rigSpecular: 0.22,
       keyScale: this.keyScale,
+      flash: this.flash,
+      sunVis: this.sunVis,
     });
     applyViewmodelSurface(wood, {
       key: 'wood',
@@ -172,6 +198,8 @@ export class Viewmodel implements System {
       rigStrength: 0.58,
       rigSpecular: 0.05,
       keyScale: this.keyScale,
+      flash: this.flash,
+      sunVis: this.sunVis,
     });
     applyViewmodelSurface(glove, {
       key: 'glove',
@@ -179,12 +207,39 @@ export class Viewmodel implements System {
       rimStrength: 0.08,
       wearRough: 0.06,
       grazeKnee: 0.34,
-      grazeFloor: 0.62,
+      // 0.62 kept ~70% of the grazing env sheen and the glove rendered as one
+      // uniform grey sheen (review wpn-1); 0.38 lets the knuckle panels and
+      // the weave carry it instead.
+      grazeFloor: 0.38,
       rigStrength: 0.62,
       // Dropped so the glove stops picking up the receiver's sheen and reads as
       // fabric next to it.
       rigSpecular: 0.05,
       keyScale: this.keyScale,
+      flash: this.flash,
+      sunVis: this.sunVis,
+      sheen: 0.12,
+      // Review 1: the camera-parented fill (1.5 x rig) and a 0.34 sky floor
+      // filled every shade side, so the glove spanned 14 luma. Let it fall off.
+      fillScale: 0.3,
+      skyFloor: 0.12,
+    });
+    // Jacket sleeve: matte cloth, no rim, a cloth sheen instead.
+    applyViewmodelSurface(sleeve, {
+      key: 'sleeve',
+      rimColor: 0x000000,
+      rimStrength: 0,
+      wearRough: 0,
+      grazeKnee: 0.3,
+      grazeFloor: 0.32,
+      rigStrength: 0.5,
+      rigSpecular: 0.02,
+      keyScale: this.keyScale,
+      flash: this.flash,
+      sunVis: this.sunVis,
+      sheen: 0.32,
+      fillScale: 0.3,
+      skyFloor: 0.12,
     });
 
     const parts = buildAkm();
@@ -195,7 +250,10 @@ export class Viewmodel implements System {
     // parts read as one welded object rather than as parts floating near each
     // other. Static merged geometry, so it is a one-off boot cost with no
     // runtime price at all.
-    bakeVertexAO([parts.metal, parts.wood, hands], 0.5);
+    // The 3rd argument also bakes the camera-parented KEY's self-shadow
+    // (vColor.a; rig space ~ view space in the hold poses), so the thumb
+    // shadows the palm and the wood shadows the palm heel (review 1).
+    bakeVertexAO([parts.metal, parts.wood, hands.glove, hands.sleeve], 0.5, new THREE.Vector3(-0.46, 0.7, 0.55));
 
     const g = this.weaponRoot;
     const meshes: THREE.Mesh[] = [];
@@ -203,13 +261,13 @@ export class Viewmodel implements System {
     for (const [geo, mat] of [
       [parts.metal, metal],
       [parts.wood, wood],
-      [hands, glove],
+      [hands.glove, glove],
+      [hands.sleeve, sleeve],
     ] as [THREE.BufferGeometry, THREE.MeshStandardMaterial][]) {
-      // Transparent queue at alpha 1: this is how the rig claims the LAST draws
-      // in the frame (three runs the whole transparent list after all opaques),
-      // which is what makes the depth clear below safe. The shader forces
-      // diffuseColor.a to 1, so the blend is a straight copy.
-      mat.transparent = true;
+      // OPAQUE queue, first draws of the frame (renderOrder -1e6..): the
+      // opaque sort is groupOrder -> renderOrder -> material -> z, so the four
+      // rig draws are adjacent and beginPass/endPass bracket exactly them.
+      mat.transparent = false;
       mat.depthWrite = true;
       mat.depthTest = true;
       const mesh = new THREE.Mesh(geo, mat);
@@ -222,7 +280,7 @@ export class Viewmodel implements System {
     }
 
     // First rig draw of the frame opens the viewmodel pass, last one closes it.
-    meshes[0].onBeforeRender = (renderer) => this.beginPass(renderer);
+    meshes[0].onBeforeRender = (renderer, scene) => this.beginPass(renderer, scene);
     meshes[meshes.length - 1].onAfterRender = () => this.endPass();
 
     this.muzzleAnchor.position.set(0, BORE_Y, MUZZLE_Z - 0.002);
@@ -316,8 +374,41 @@ export class Viewmodel implements System {
   /** Swap the world projection for the viewmodel's, and give the rig a clean
    *  depth buffer. Runs inside the render, immediately before the first rig
    *  draw. */
-  private beginPass(renderer: THREE.WebGLRenderer): void {
+  private beginPass(renderer: THREE.WebGLRenderer, scene: THREE.Scene): void {
     if (this.swapped) return;
+    // BODY SHADOW OF THE SUN (review wpnfix-0). The shooter's head and
+    // shoulders sit on the view axis behind the lens; a sun there must not
+    // reach the gun's lens-facing faces. View-space +z is behind the camera.
+    if (!this.sun) {
+      scene.traverse((o) => {
+        if (!this.sun && (o as THREE.DirectionalLight).isDirectionalLight) this.sun = o as THREE.DirectionalLight;
+      });
+    }
+    if (this.sun) {
+      this.sun.updateMatrixWorld();
+      this.sun.target.updateMatrixWorld();
+      _sd.setFromMatrixPosition(this.sun.matrixWorld)
+        .sub(_mv.setFromMatrixPosition(this.sun.target.matrixWorld))
+        .normalize()
+        .transformDirection(this.camera.matrixWorldInverse);
+      const t = Math.min(1, Math.max(0, (_sd.z - 0.5) / (0.92 - 0.5)));
+      this.sunVis.value = 1 - 0.85 * t * t * (3 - 2 * t);
+    }
+    // Flash-dependent rig terms are resolved at RENDER time (review wpn-m1):
+    // CombatFX.update ages the flash after Viewmodel.update has run, so a
+    // duck computed in update() never matched the flash actually on screen.
+    // The uniform objects are shared, so this reaches all four materials
+    // before any of them uploads.
+    const fk = vmLink.flashKey;
+    // ADS halves the camera-parented key: the up-facing dust cover takes it at
+    // N.L ~0.74 in the sight picture and rendered as warm tan plastic (review 1).
+    this.keyScale.value = (1 - fk * 0.65) * (1 - 0.5 * this.adsT);
+    if (fk > 0.001) {
+      this.muzzleAnchor.getWorldPosition(_mv).applyMatrix4(this.camera.matrixWorldInverse);
+      this.flash.value.set(_mv.x, _mv.y, _mv.z, fk);
+    } else {
+      this.flash.value.w = 0;
+    }
     this.savedProj.copy(this.camera.projectionMatrix);
     this.savedProjInv.copy(this.camera.projectionMatrixInverse);
     this.camera.projectionMatrix.copy(this.vmCam.projectionMatrix);
@@ -349,10 +440,7 @@ export class Viewmodel implements System {
     // left rendering through the weapon's projection. Cheap to make impossible.
     this.endPass();
     this.applyCaptureFov();
-    // The fixed key rig ducks to ~0.35 while the muzzle flash's own light is
-    // up, so the flash IS the key on the firing frame rather than a second one
-    // stacked on top of it (see vmLink.flashKey).
-    this.keyScale.value = 1 - vmLink.flashKey * 0.65;
+    // (The flash duck of the key rig is applied at render time - beginPass.)
 
     const g = this.weaponRoot;
     const k1 = Math.min(1, dt * 12);
@@ -399,15 +487,23 @@ export class Viewmodel implements System {
       g.rotation.z -= s * 0.18;
     }
 
-    // Fire kick spring — mostly rotation in ADS so the sight picture jumps
-    // without the weapon walking out of the frame.
-    if (this.kick > 0) {
-      this.kick = Math.max(0, this.kick - dt * 9);
-      const k = this.kick;
-      g.position.z += k * 0.035 * (1 - ads * 0.72);
-      g.position.y += k * 0.006;
-      g.rotation.x += k * 0.055;
-      g.rotation.z += k * 0.02 * (1 - ads);
+    // Fire kick — mostly rotation in ADS so the sight picture jumps without
+    // the weapon walking out of the frame. Driven by the WEAPON's own recoil
+    // channel now (review wpn-13): RecoilState already computes a per-round,
+    // pattern-shaped view kick (degrees) and punch envelope that nothing read.
+    // The fixed spring stays as the fallback for the shot harness, which
+    // builds this rig without a Weapon.
+    this.kick = Math.max(0, this.kick - dt * 9);
+    const w = this.weapon as Weapon | null;
+    const punch = Math.max(this.kick * (w ? 0 : 1), w ? w.viewPunch01 : 0);
+    const kickP = w ? w.viewKickPitch * DEG : this.kick * 0.055;
+    const kickY = w ? w.viewKickYaw * DEG : 0;
+    if (punch > 0 || kickP !== 0 || kickY !== 0) {
+      g.position.z += punch * 0.035 * (1 - ads * 0.72);
+      g.position.y += punch * 0.006;
+      g.rotation.x += kickP + punch * 0.012;
+      g.rotation.y += kickY * (1 - ads * 0.5); // +yaw = muzzle left, same sign as recoil.ts viewYaw
+      g.rotation.z += punch * 0.02 * (1 - ads);
     }
 
     // Reload dip + tilt
@@ -423,7 +519,13 @@ export class Viewmodel implements System {
 
     this.syncCamera();
     vmLink.active = true;
+    vmLink.vmProj = this.vmCam.projectionMatrix;
+    vmLink.vmProjInv = this.vmCam.projectionMatrixInverse;
+    vmLink.vmDepthMax = VM_DEPTH_RANGE_MAX;
     this.muzzleDir(vmLink.dir);
+    // Current-frame muzzle for the gun-attached flash layers (review wpn-8).
+    this.muzzleAnchor.getWorldPosition(vmLink.muzzle);
+    vmLink.muzzleSeq++;
   }
 
   /** Keeps the viewmodel projection matched to the world camera's aspect and to

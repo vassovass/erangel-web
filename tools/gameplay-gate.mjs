@@ -25,10 +25,27 @@ const run = (label, cmd, args) => {
 if (!run('typecheck', 'npx', ['tsc', '--noEmit'])) process.exit(1);
 if (!run('build', 'npx', ['vite', 'build', '--outDir', OUT_DIR])) process.exit(1);
 
+// Kill the whole process tree. On Windows child.kill() terminates only the
+// top process and orphans anything beneath it with the port still bound.
+const killTree = (child) => {
+  if (!child || child.pid == null) return;
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+  else {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+};
+
 console.log(`\n=== serving ${OUT_DIR} on :${PORT} ===`);
-const server = spawn('npx', ['vite', 'preview', '--outDir', OUT_DIR, '--port', String(PORT), '--strictPort'], {
-  cwd: ROOT, shell: true, stdio: ['ignore', 'pipe', 'pipe'],
-});
+// vite's own bin under this node, no shell: the child IS the server.
+const viteBin = resolve(ROOT, 'node_modules/vite/bin/vite.js');
+const previewArgs = ['preview', '--outDir', OUT_DIR, '--port', String(PORT), '--strictPort'];
+const server = existsSync(viteBin)
+  ? spawn(process.execPath, [viteBin, ...previewArgs], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] })
+  : spawn('npx', ['vite', ...previewArgs], { cwd: ROOT, shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
 await new Promise((r) => setTimeout(r, 6000));
 
 const url = `http://localhost:${PORT}`;
@@ -48,7 +65,7 @@ try {
     if (!run(label, 'node', [script, '--url', url])) failed.push(label);
   }
 } finally {
-  server.kill('SIGTERM');
+  killTree(server);
 }
 
 console.log('');

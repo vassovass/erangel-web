@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
-import { parseBootParams, quality } from '../core/settings';
+import { debugHooks, parseBootParams, quality } from '../core/settings';
 
 // Analytic sky + sun + atmosphere. The sky gets rendered once into a PMREM
 // environment map so every PBR material receives plausible ambient and
@@ -43,6 +43,12 @@ export interface Atmosphere {
   sunDir: THREE.Vector3;
   /** Re-renders the environment map (call once after setup or on tod change). */
   bakeEnvironment(renderer: THREE.WebGLRenderer, scene: THREE.Scene): void;
+  /**
+   * Per-frame sky-cache refresh (no-op unless quality.skyCacheSize > 0). Call
+   * once per frame BEFORE the frame's render: it re-shades one band of the
+   * cached dome on the frame counter, so the cloud drift keeps moving.
+   */
+  updateSkyCache(renderer: THREE.WebGLRenderer): void;
 }
 
 /** Sun elevation in degrees for a 0..24 time of day. */
@@ -524,7 +530,7 @@ interface SkyDials {
 }
 
 /** Injects the cloud/curve/haze layer into a Sky instance's shader. */
-function patchSky(sky: Sky, d: SkyDials, sunDir: THREE.Vector3, showSunDisc: boolean): void {
+function patchSky(sky: Sky, d: SkyDials, sunDir: THREE.Vector3, showSunDisc: boolean, cloudAlpha = false): void {
   const mat = sky.material as THREE.ShaderMaterial;
   const u = mat.uniforms;
   u.sunPosition.value.copy(sunDir);
@@ -555,90 +561,103 @@ function patchSky(sky: Sky, d: SkyDials, sunDir: THREE.Vector3, showSunDisc: boo
     'void main() {',
     `${CLOUD_HELPERS}\nvoid main() {`
   );
+  // The sky-cache bake keeps the cloud cover in alpha: the display shader needs
+  // it to dim the sun disc behind a cloud exactly as CLOUD_BODY does.
+  if (cloudAlpha) {
+    mat.fragmentShader = mat.fragmentShader.replace(tailMarker, 'gl_FragColor = vec4( texColor, cloudMask );');
+  }
 }
 
-// --- shadow frustum fitting -------------------------------------------------
-// One directional shadow whose ortho box is refitted to the camera's frustum
-// every frame. It carries PROPS ONLY — buildings, poles, fences, trees — and
-// the terrain is no longer in its caster set.
+// --- sky cache (medium/low presets) -----------------------------------------
+// After the terrain, the analytic dome is the most expensive shader in the
+// frame: ~27 value-noise octaves of cloud plus the Preetham scattering on every
+// visible sky pixel, every frame (5.5-6.3 ms GPU at medium on the HD 620 by
+// hiding the dome, across the three perf poses). Nothing in it changes between
+// frames except a slow cloud drift (~0.13 degrees per second for the cumulus,
+// a few times that for the cirrus and stratus).
 //
-// That split is deliberate. A single 2048 map stretched over a 700m vista is
-// 0.9 m/texel, which is too coarse for a fence post's contact shadow and too
-// close to the light plane for a ridge 600m up-sun to even be inside the
-// frustum. Landform self-shadowing now comes from a CPU horizon-march baked
-// into the terrain control map (terrain.ts buildOcclusion), which is exact to
-// 1.2m over the whole 1200m island, costs one texture fetch, and takes 524K
-// triangles back out of the depth pass. What is left for the real-time map is
-// the near field, so the fit range collapses to ~250m and buys 0.12 m/texel.
+// The play presets therefore shade the dome into a cube (rgb = the dome exactly
+// as CLOUD_BODY leaves it before the sun disc, a = cloud cover), and the
+// visible dome becomes a cube fetch plus the analytic sun disc and aureole,
+// which stay per-pixel because they are the only sharp features up there. The
+// drift is kept by re-shading one `skyCacheRows`-row band per frame, round
+// robin over the cloud-carrying texels, on the frame counter (deterministic,
+// so captures stay byte-reproducible). `ultra` (and `high`) keep the per-pixel
+// dome, unchanged. Measured GPU: see the perf-render lines in PROGRESS.md.
+//
+// TWO SNAPSHOTS, NO STEPPING. Overwriting a band in place made each texel jump
+// by a whole sweep of drift (~100 frames) at once and left a travelling seam
+// between the newest and the oldest band (measured: cloud edges stepping by up
+// to 13/255 every ~2 s). So every band keeps two snapshots one sweep apart, in
+// two cubes (sweeps alternate between them), and the display blends them by
+// the band's age: a band refreshed this frame shows its older snapshot, one
+// about to be refreshed shows its newer one, and in between it dissolves
+// linearly. Every texel therefore shows the deck one sweep in the past, the
+// seam carries no time step, and the motion is a slow dissolve instead of a
+// tick. A third, R8 cube holds each texel's band index (255 = static texel).
 
-const UP = new THREE.Vector3(0, 1, 0);
-const _target = new THREE.Vector3();
-const _eye = new THREE.Vector3();
-const _fwd = new THREE.Vector3();
-const _corner = new THREE.Vector3();
-const _lightM = new THREE.Matrix4();
-const _viewM = new THREE.Matrix4();
+const SKY_CACHE_VERT = /* glsl */ `
+varying vec3 vWorldPosition;
+void main() {
+  vec4 worldPosition = modelMatrix * vec4( position, 1.0 );
+  vWorldPosition = worldPosition.xyz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+  gl_Position.z = gl_Position.w; // far plane, as the stock dome
+}`;
 
-function fitSunShadow(sun: THREE.DirectionalLight, sunDir: THREE.Vector3, camera: THREE.Camera): void {
-  const cam = camera as THREE.PerspectiveCamera;
-  if (!cam.isPerspectiveCamera) return;
-
-  cam.getWorldDirection(_fwd);
-  const groundY = 0;
-  const camH = Math.max(cam.position.y - groundY, 1.0);
-  const pitchDown = Math.max(-_fwd.y, 0);
-  const dist = Math.min(
-    quality.shadowDistance,
-    Math.max(70, 55 + camH * 2.4 + pitchDown * 180)
-  );
-
-  _target.set(cam.position.x, 0, cam.position.z);
-  _eye.copy(sunDir).multiplyScalar(500).add(_target);
-  _lightM.lookAt(_eye, _target, UP);
-  _lightM.setPosition(_eye);
-  _viewM.copy(_lightM).invert();
-
-  const tanH = Math.tan(THREE.MathUtils.degToRad(cam.fov * 0.5));
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const d of [Math.max(cam.near, 0.5), dist]) {
-    const hh = tanH * d;
-    const hw = hh * cam.aspect;
-    for (let s = 0; s < 4; s++) {
-      const sx = s & 1 ? 1 : -1;
-      const sy = s & 2 ? 1 : -1;
-      _corner.set(sx * hw, sy * hh, -d).applyMatrix4(cam.matrixWorld).applyMatrix4(_viewM);
-      if (_corner.x < minX) minX = _corner.x;
-      if (_corner.x > maxX) maxX = _corner.x;
-      if (_corner.y < minY) minY = _corner.y;
-      if (_corner.y > maxY) maxY = _corner.y;
-      if (_corner.z < minZ) minZ = _corner.z;
-      if (_corner.z > maxZ) maxZ = _corner.z;
+const SKY_CACHE_FRAG = /* glsl */ `
+uniform samplerCube uCache;
+uniform samplerCube uCache2;
+uniform samplerCube uBand;
+uniform float uLast;   // refresh counter of this frame's band, mod 2 * uBands
+uniform float uBands;  // bands per sweep
+uniform float uBlend;  // 1 when the deck drifts (two-snapshot blend), 0 static
+uniform vec3 uSunDir;
+uniform vec3 uSunTint;
+uniform float uSunDisc;
+varying vec3 vWorldPosition;
+void main() {
+  vec3 direction = normalize( vWorldPosition - cameraPosition );
+  vec4 c = textureCube( uCache, direction );
+  if ( uBlend > 0.5 ) {
+    float b = floor( textureLod( uBand, direction, 0.0 ).r * 255.0 + 0.5 );
+    if ( b < 254.5 ) {
+      // Frames since this band was re-shaded, and which cube got that write
+      // (sweeps alternate cubes, so it is the parity of that sweep).
+      float age = mod( uLast - b, uBands );
+      float cb = mod( uLast - age, 2.0 * uBands );
+      float newerIsB = step( uBands - 0.5, cb );
+      vec4 c2 = textureLod( uCache2, direction, 0.0 );
+      vec4 newer = mix( c, c2, newerIsB );
+      vec4 older = mix( c2, c, newerIsB );
+      c = mix( older, newer, age / uBands );
     }
   }
-  // Snap the box to whole shadow texels so it does not swim under camera motion.
-  const texel = Math.max(maxX - minX, maxY - minY) / quality.shadowMapSize;
-  minX = Math.floor(minX / texel) * texel;
-  maxX = Math.ceil(maxX / texel) * texel;
-  minY = Math.floor(minY / texel) * texel;
-  maxY = Math.ceil(maxY / texel) * texel;
+  // Sun disc + aureole: CLOUD_BODY's last block, verbatim, against the cached
+  // cloud cover.
+  float cosSun = dot( direction, uSunDir );
+  float sinA = length( cross( direction, uSunDir ) );
+  float front = step( 0.0, cosSun );
+  float disc = ( 1.0 - smoothstep( 0.0040, 0.0058, sinA ) ) * front;
+  float aureole = ( exp( - sinA * 26.0 ) * 0.85 + exp( - sinA * 4.2 ) * 0.11 ) * front;
+  vec3 texColor = c.rgb + uSunTint * ( disc * 10.5 + aureole * 2.1 ) * uSunDisc * ( 1.0 - c.a * 0.85 );
+  gl_FragColor = vec4( texColor, 1.0 );
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
 
-  const cs = sun.shadow.camera;
-  cs.left = minX; cs.right = maxX; cs.bottom = minY; cs.top = maxY;
-  // Normal-offset bias scaled to the CURRENT texel footprint (~1.5 texels). The
-  // fit range moves with the camera, so a constant bias is either acne at vista
-  // range or detached contact shadows at eye level.
-  sun.shadow.normalBias = texel * 1.5;
-  // main.ts parks the light 500m up-sun of the camera's ground point, so the
-  // whole 250m fit box sits comfortably in front of it. Pull near back to the
-  // light plane and push far past the box so nothing standing between the two
-  // is clipped out of the depth pass.
-  cs.near = Math.max(0.5, -maxZ - 260);
-  cs.far = -minZ + 260;
-  cs.updateProjectionMatrix();
+/** +Y, the one cube face that is cloud from edge to edge. -Y carries none. */
+const SKY_CACHE_TOP_FACE = 2;
+const SKY_CACHE_SIDE_FACES = [0, 1, 4, 5];
+const _skyProbe = new THREE.Vector3();
 
-  sun.target.position.copy(_target);
-  sun.position.copy(_eye);
-}
+// --- shadow frustum fitting -------------------------------------------------
+// The sun shadow's ortho box is fitted in world/bld-shadow.ts (fitSunShadowPre,
+// on scene.onBeforeRender, before three's shadow pass). An older fit used to run
+// here from the dome's onBeforeRender, i.e. AFTER the shadow pass and after the
+// light uniforms were read, so everything it wrote was overwritten before use;
+// with the shadow cadence it would have leaked a mismatched normalBias into the
+// skipped frames, so it is gone.
 
 export function createAtmosphere(timeOfDay: number): Atmosphere {
   const sky = new Sky();
@@ -718,14 +737,95 @@ export function createAtmosphere(timeOfDay: number): Atmosphere {
   hemi.color.setRGB(0.055, 0.062, 0.076);
   hemi.groundColor.setRGB(0.22, 0.190, 0.145);
 
+  // SKY CACHE (see the block above SKY_CACHE_VERT). Read the dial here, inside
+  // the constructor, never at module scope: presets apply after module init.
+  const cacheSize = quality.skyCacheSize;
+  const cacheRows = Math.max(0, Math.min(quality.skyCacheRows, cacheSize));
+  let cachePaused = false;
+  let cache: {
+    rt: THREE.WebGLCubeRenderTarget;
+    /** Second snapshot cube and the band-index cube (drifting deck only). */
+    rt2: THREE.WebGLCubeRenderTarget | null;
+    bandRT: THREE.WebGLCubeRenderTarget | null;
+    cam: THREE.CubeCamera;
+    scene: THREE.Scene;
+    bake: Sky;
+    frame: number;
+    /** Refresh counter mod 2 x bands: band = count % bands, cube = count >= bands. */
+    count: number;
+    /** [face, firstRow, rowCount] bands to re-shade, built at the boot bake. */
+    bands: [number, number, number][] | null;
+  } | null = null;
+  if (cacheSize > 0) {
+    const cubeOpts = {
+      type: THREE.HalfFloatType,
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+    } as const;
+    const rt = new THREE.WebGLCubeRenderTarget(cacheSize, cubeOpts);
+    const rt2 = cacheRows > 0 ? new THREE.WebGLCubeRenderTarget(cacheSize, cubeOpts) : null;
+    const bandRT = cacheRows > 0
+      ? new THREE.WebGLCubeRenderTarget(cacheSize, {
+        format: THREE.RedFormat,
+        type: THREE.UnsignedByteType,
+        generateMipmaps: false,
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+      })
+      : null;
+    const bake = new Sky();
+    bake.scale.setScalar(45000);
+    // Disc off (it stays analytic in the display shader); cloud cover in alpha.
+    patchSky(bake, dials, sunDir, false, true);
+    const bakeScene = new THREE.Scene();
+    bakeScene.add(bake);
+    const cam = new THREE.CubeCamera(1.0, 120000, rt);
+    bakeScene.add(cam);
+    cache = { rt, rt2, bandRT, cam, scene: bakeScene, bake, frame: 0, count: 0, bands: null };
+    // The visible dome keeps its mesh, transform, far-plane depth and draw slot;
+    // only its material changes.
+    const analytic = sky.material as THREE.ShaderMaterial;
+    sky.material = new THREE.ShaderMaterial({
+      name: 'SkyCacheShader',
+      uniforms: {
+        uCache: { value: rt.texture },
+        uCache2: { value: (rt2 ?? rt).texture },
+        uBand: { value: (bandRT ?? rt).texture },
+        uLast: { value: 0 },
+        uBands: { value: 1 },
+        uBlend: { value: 0 },
+        uSunDir: { value: sunDir.clone().normalize() },
+        uSunTint: { value: sunTint.clone() },
+        uSunDisc: { value: 1 },
+      },
+      vertexShader: SKY_CACHE_VERT,
+      fragmentShader: SKY_CACHE_FRAG,
+      side: THREE.BackSide,
+      depthWrite: false,
+    });
+    if (debugHooks) {
+      // Perf-pass hook (debug builds only): in-page A/B of the cached and the
+      // analytic dome in one boot. setRows(0) pauses the band refresh; the
+      // schedule resumes where it stopped, so a timed run sees a real rotation.
+      const cachedMat = sky.material;
+      (window as unknown as Record<string, unknown>).__SKYCACHE__ = {
+        useAnalytic: (on: boolean) => { sky.material = on ? analytic : cachedMat; },
+        setRows: (n: number) => { cachePaused = n <= 0; },
+        band: () => cache?.count ?? -1,
+      };
+    } else {
+      // Never compiled (swapped before the first frame); drop it.
+      analytic.dispose();
+    }
+  }
+
   // Frame-stepped clock: capture waits a fixed frame count, so a fixed dt keeps
   // every screenshot byte-comparable between cycles.
   let frame = 0;
-  sky.onBeforeRender = (_r: THREE.WebGLRenderer, _s: THREE.Scene, camera: THREE.Camera) => {
-    (sky.material as THREE.ShaderMaterial).uniforms.time.value = frame++ / 60;
-    // The shadow map renders before the scene, so this lands one frame later —
-    // harmless for a static capture and imperceptible in motion.
-    fitSunShadow(sun, sunDir, camera);
+  sky.onBeforeRender = () => {
+    const u = (sky.material as THREE.ShaderMaterial).uniforms;
+    if (u.time) u.time.value = frame++ / 60;
   };
   (window as unknown as Record<string, unknown>).__PROBE__ = () => {
     const cs = sun.shadow.camera;
@@ -788,8 +888,138 @@ export function createAtmosphere(timeOfDay: number): Atmosphere {
       }
       skyEnv.pending.length = 0;
       pmrem.dispose();
+
+      // Whole sky cache, once, at the clock's start (time 0, as the per-pixel
+      // dome's first frame).
+      if (cache) {
+        (cache.bake.material as THREE.ShaderMaterial).uniforms.time.value = 0;
+        cache.cam.update(renderer, cache.scene);
+        if (cache.rt2 && cache.bandRT) {
+          // Both snapshot cubes start identical (the static texels never change
+          // again), then the band-index cube is painted with the schedule.
+          cache.cam.renderTarget = cache.rt2;
+          cache.cam.update(renderer, cache.scene);
+          cache.cam.renderTarget = cache.rt;
+          cache.bands = buildSkyBands(cache.cam, cacheSize, cacheRows);
+          // The band index is stored as R8 (255 = static texel).
+          if (cache.bands.length > 254) throw new Error('sky cache: too many refresh bands for the R8 index');
+          paintBandIndex(renderer, cache.cam, cache.bandRT, cache.bands, cacheSize);
+          const u = (sky.material as THREE.ShaderMaterial).uniforms;
+          if (u.uBands) {
+            u.uBands.value = cache.bands.length;
+            u.uBlend.value = 1;
+          }
+        }
+      }
     },
+    updateSkyCache,
   };
+
+  function updateSkyCache(renderer: THREE.WebGLRenderer): void {
+    if (!cache || !cache.bands || !cache.rt2 || cachePaused) return;
+    // One band of rows per frame, round robin, over ONLY the texels the drift
+    // moves: the whole +Y face and the upper half of each side face (clouds
+    // stop at direction.y = -0.01, a few rows under each side face's centre
+    // line). The rest of the dome is time-invariant and keeps its boot bake.
+    // At 1024 px and 32 rows a sweep is ~100 bands (32 on +Y, 17 on each side
+    // face). Sweeps alternate between the two snapshot cubes; the display blends
+    // a band's two snapshots by its age (see TWO SNAPSHOTS above). Measured
+    // band cost: see the perf-render lines in management/PROGRESS.md.
+    const nb = cache.bands.length;
+    const k = cache.count;
+    const [face, y0, rows] = cache.bands[k % nb];
+    cache.count = (k + 1) % (2 * nb);
+    cache.frame++;
+    (cache.bake.material as THREE.ShaderMaterial).uniforms.time.value = cache.frame / 60;
+    const su = (sky.material as THREE.ShaderMaterial).uniforms;
+    if (su.uLast) su.uLast.value = k;
+
+    const rt = k >= nb ? cache.rt2 : cache.rt;
+    const prevTarget = renderer.getRenderTarget();
+    const prevFace = renderer.getActiveCubeFace();
+    const prevMip = renderer.getActiveMipmapLevel();
+    const prevAutoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    rt.scissor.set(0, y0, cacheSize, rows);
+    rt.scissorTest = true;
+    cache.scene.updateMatrixWorld();
+    renderer.setRenderTarget(rt, face);
+    renderer.render(cache.scene, cache.cam.children[face] as THREE.Camera);
+    rt.scissorTest = false;
+    renderer.setRenderTarget(prevTarget, prevFace, prevMip);
+    renderer.autoClear = prevAutoClear;
+  }
+}
+
+/**
+ * Writes each sky-cache texel's band index (0..bands-1, 255 = never refreshed)
+ * into an R8 cube with the SAME face cameras and scissor rows the refresh uses,
+ * so the display reads exactly the band a texel was written by.
+ */
+function paintBandIndex(
+  renderer: THREE.WebGLRenderer, cubeCam: THREE.CubeCamera, target: THREE.WebGLCubeRenderTarget,
+  bands: [number, number, number][], size: number,
+): void {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uVal: { value: 1 } },
+    vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }',
+    fragmentShader: 'uniform float uVal; void main() { gl_FragColor = vec4( uVal, 0.0, 0.0, 1.0 ); }',
+    side: THREE.BackSide,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const geo = new THREE.BoxGeometry(100, 100, 100);
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geo, mat));
+  const prevTarget = renderer.getRenderTarget();
+  const prevAutoClear = renderer.autoClear;
+  renderer.autoClear = false;
+  const cams = cubeCam.children as THREE.Camera[];
+  for (let f = 0; f < 6; f++) {
+    mat.uniforms.uVal.value = 1;
+    target.scissorTest = false;
+    renderer.setRenderTarget(target, f);
+    renderer.render(scene, cams[f]);
+  }
+  bands.forEach(([f, y0, rows], i) => {
+    mat.uniforms.uVal.value = i / 255;
+    target.scissor.set(0, y0, size, rows);
+    target.scissorTest = true;
+    renderer.setRenderTarget(target, f);
+    renderer.render(scene, cams[f]);
+  });
+  target.scissorTest = false;
+  renderer.setRenderTarget(prevTarget);
+  renderer.autoClear = prevAutoClear;
+  geo.dispose();
+  mat.dispose();
+}
+
+/**
+ * The sky-cache refresh schedule: the +Y face whole, and for each side face the
+ * half that looks above the horizon (plus a margin for the deck's -0.01 floor).
+ * Which half that is depends on the cube camera's flip (three uses fov -90), so
+ * it is found by projecting a point above the horizon, not assumed.
+ */
+function buildSkyBands(cubeCam: THREE.CubeCamera, size: number, rows: number): [number, number, number][] {
+  const cams = cubeCam.children as THREE.PerspectiveCamera[];
+  const spans: [number, number, number][] = [[SKY_CACHE_TOP_FACE, 0, size]];
+  const half = size >> 1;
+  const margin = Math.ceil(size / 128);
+  for (const f of SKY_CACHE_SIDE_FACES) {
+    const cam = cams[f];
+    cam.updateMatrixWorld();
+    cam.getWorldDirection(_skyProbe);
+    _skyProbe.y = 0.5;
+    _skyProbe.add(cam.position).project(cam);
+    // NDC y < 0 -> above-horizon texels sit in the LOW rows of this face.
+    spans.push(_skyProbe.y < 0 ? [f, 0, half + margin] : [f, half - margin, size - (half - margin)]);
+  }
+  const bands: [number, number, number][] = [];
+  for (const [f, start, count] of spans) {
+    for (let y = start; y < start + count; y += rows) bands.push([f, y, Math.min(rows, start + count - y)]);
+  }
+  return bands;
 }
 
 /**

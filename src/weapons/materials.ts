@@ -34,7 +34,14 @@ import type { MaterialRecipe } from '../gen/texgen';
 export const gunMetalRecipe: MaterialRecipe = {
   name: 'gunMetal',
   period: 6,
-  normalStrength: 0.22,
+  // 0.22 tilted the bake's normals ~3 degrees at most: nothing in the 1024 bake
+  // reached the screen (review wpn-1). 0.6 puts the phosphate tooth and the
+  // draw marks into the specular response, which is where a dark metal's
+  // identity lives.
+  // 0.6 -> 0.35 (review 1): with the draw ridges running along the view axis
+  // in ADS, 0.6 broke the grazing sky reflection into streaks converging on
+  // the sights. The phosphate tooth stays in roughness, where it belongs.
+  normalStrength: 0.35,
   aoStrength: 0.7,
   size: 1024,
   glsl: /* glsl */ `
@@ -64,17 +71,36 @@ void materialSample(in vec2 uv, out vec3 albedo, out float height, out float rou
   // near-black at metalness 0.9 removed the diffuse term entirely, which left
   // the whole receiver riding on grazing-angle specular — i.e. a black cut-out
   // with no plane separation between dust cover, gas tube and barrel.
-  vec3 park = vec3(0.132, 0.128, 0.121);
+  //
+  // OVERNIGHT wpn-1: authored at 0.132 (linear 0.012) at metalness 0.35, the
+  // diffuse floor was 0.008 - darker than charcoal - and the receiver rendered
+  // as smooth navy env gradients with no material in it. Phosphate is a
+  // DIELECTRIC coating: metalness now 0.06 on the finish (F0 stays a neutral
+  // ~0.04), albedo up to 0.152 (linear 0.016), so diffuse is ~2x what it was
+  // while the gun stays well under the glove/sleeve values. (0.17 at full rig
+  // strength washed the ADS dust cover out to pale grey in the c1 capture.)
+  // REVIEW 1: 0.152 sRGB is linear ~0.020 (not the 0.016 this note used to
+  // claim), and the warm (0.152, 0.148, 0.14) under a warm key read as tan
+  // plastic on the ADS dust cover. PUBG's black rifle reads COOL and dark:
+  // (0.128, 0.134, 0.142) sRGB = linear ~(0.015, 0.016, 0.018).
+  vec3 park = vec3(0.128, 0.134, 0.142);
   vec3 steel = vec3(0.40, 0.405, 0.415);
   albedo = mix(park, steel, wear);
+  // Slow mottling of the finish (oil, handling): +-6% value at ~24 texels per
+  // cycle, so long flats stop rendering as one flat CG gradient.
+  float mottle = fbm(p * 2.0, uPeriod * 2.0, 3, 0.5);
+  albedo *= 0.94 + mottle * 0.12;
   // Keep the tooth mostly OUT of albedo. At viewmodel scale its cycle lands
   // near a pixel, and an albedo term at that frequency aliases into sandpaper
   // speckle instead of reading as a fine matte finish.
   albedo *= 0.96 + tooth * 0.07;
 
-  height = 0.5 + tooth * 0.1 + draw * 0.04 - scratch * 0.22;
-  rough = mix(0.58 - tooth * 0.12, 0.34, wear) + grit * 0.03;
-  metal = mix(0.35, 0.90, wear);
+  height = 0.5 + tooth * 0.1 + draw * 0.015 - scratch * 0.22;
+  // Roughness breakup carries the identity: oily patches (mottle low) run
+  // glossier, dry phosphate runs matte, so the rig and sky highlights break up
+  // across a flat instead of sliding along it as one smooth band.
+  rough = mix(0.5 + mottle * 0.22 - tooth * 0.12, 0.34, wear) + grit * 0.05;
+  metal = mix(0.06, 0.90, wear);
 }
 `,
 };
@@ -142,7 +168,7 @@ void materialSample(in vec2 uv, out vec3 albedo, out float height, out float rou
 export const gunGloveRecipe: MaterialRecipe = {
   name: 'gunGlove',
   period: 4,
-  normalStrength: 0.2,
+  normalStrength: 0.45,
   aoStrength: 0.85,
   size: 512,
   glsl: /* glsl */ `
@@ -167,13 +193,53 @@ void materialSample(in vec2 uv, out vec3 albedo, out float height, out float rou
   // bare cream plastic. ~0.10 puts it around 2x the receiver — a clear value
   // step, which is what the reference shows, without becoming the brightest
   // object in the frame.
-  vec3 leather = vec3(0.098, 0.089, 0.076);
-  vec3 pad = vec3(0.128, 0.115, 0.096);
-  albedo = mix(leather, pad, panel * 0.55);
-  albedo *= 0.97 + weave * 0.035 + grain * 0.06;
+  // REVIEW 1 (wpn-1, glove half): 0.098 / 0.128 sRGB is linear 0.010-0.015,
+  // and with the fill and sky floor carrying the shade side the glove spanned
+  // 14 luma (brown clay). Albedo up to ~0.15-0.19 sRGB (linear 0.019-0.03)
+  // while viewmodel.ts drops the glove's fill and sky floor (fillScale,
+  // skyFloor), so the key lays a lit side and the shade side falls away.
+  vec3 leather = vec3(0.150, 0.136, 0.116);
+  vec3 pad = vec3(0.190, 0.172, 0.144);
+  albedo = mix(leather, pad, panel * 0.75);
+  albedo *= 0.94 + weave * 0.06 + grain * 0.1;
 
-  height = 0.5 + weave * 0.08 + panel * 0.12 - grain * 0.06;
-  rough = 0.9 - panel * 0.14 - weave * 0.04;
+  height = 0.5 + weave * 0.1 + panel * 0.16 - grain * 0.06;
+  // Knuckle panels 0.9 -> ~0.6 so the key lays a sheen across the panel row.
+  rough = 0.9 - panel * 0.3 - weave * 0.04;
+  metal = 0.0;
+}
+`,
+};
+
+/**
+ * Jacket sleeve - cotton/poly TWILL, a distinct cloth from the glove (review
+ * brief: the forearms read as bare grey tubes). Mid-value olive drab so the
+ * gloved hand reads as a darker, separate object at the cuff, and the sleeve
+ * wedge at the frame edge reads as fabric rather than as more glove. Twill
+ * runs as a 45-degree rib (integer 1:1 lattice so it tiles) at ~21 texels per
+ * cycle; the FOLDS are geometry plus a low-frequency height term, never a
+ * high-frequency albedo pattern (that moired on the old glove).
+ */
+export const gunSleeveRecipe: MaterialRecipe = {
+  name: 'gunSleeve',
+  period: 4,
+  normalStrength: 0.5,
+  aoStrength: 0.8,
+  size: 512,
+  glsl: /* glsl */ `
+void materialSample(in vec2 uv, out vec3 albedo, out float height, out float rough, out float metal) {
+  vec2 p = uv * uPeriod;
+  float twill = 0.5 + 0.5 * cos((p.x + p.y) * 6.0 * 6.2831853);
+  float slub = fbm(p * 3.0, uPeriod * 3.0, 3, 0.5);
+  float fade = fbm(p * 1.0, uPeriod, 2, 0.5);
+  vec3 cloth = vec3(0.235, 0.228, 0.178);
+  vec3 worn = vec3(0.275, 0.262, 0.208);
+  albedo = mix(cloth, worn, smoothstep(0.45, 0.85, fade) * 0.7);
+  // Twill weight in albedo 0.05 -> 0.015 (review wpnfix-3): the weave lives in
+  // the height, not as painted stripes.
+  albedo *= 0.965 + twill * 0.015 + slub * 0.1;
+  height = 0.5 + twill * 0.12 + slub * 0.08 + fade * 0.06;
+  rough = 0.86 - twill * 0.05;
   metal = 0.0;
 }
 `,
@@ -205,7 +271,36 @@ export interface VmSurfaceOpts {
    * what lets one assignment reach all three materials.
    */
   keyScale: THREE.IUniform<number>;
+  /**
+   * SHARED muzzle-flash light, one per rig, driven from viewmodel.ts at render
+   * time: xyz = muzzle position in VIEW space, w = 0..1 flash strength. This
+   * replaces the two always-on THREE.PointLights fx.ts used to keep in the
+   * scene, which made EVERY standard material in the world compile with
+   * NUM_POINT_LIGHTS=2 and pay two light loops per fragment whether or not
+   * anyone was firing (review wpn-5).
+   */
+  flash: THREE.IUniform<THREE.Vector4>;
+  /**
+   * SHARED scene-sun visibility, one per rig, driven from viewmodel.ts at
+   * render time (review wpnfix-0). 1 = the sun reaches the gun; it falls toward
+   * 0.15 as the sun swings onto the view axis BEHIND the camera, where the
+   * shooter's own head and shoulders shadow every lens-facing face. Without it
+   * a sun at the shooter's back lit every rear cap, ferrule and rib end at
+   * N.L ~0.9 and they rendered as pale tan discs on a black receiver.
+   */
+  sunVis: THREE.IUniform<number>;
+  /** Cloth sheen: a fuzz rim NOT gated on smoothness (0 = off). */
+  sheen?: number;
+  /** Multiplier on the rig FILL (default 1). Cloth wants a real shade side. */
+  fillScale?: number;
+  /** Floor of the sky/ground ambient split (default 0.34). */
+  skyFloor?: number;
 }
+
+/**
+ * Viewmodel vertex-colour layout (vm-geometry / vm-ao), "VM_COLOR":
+ *   r = tint x (1 + edge wear)   g = cavity AO   b = plain tint
+ */
 
 /**
  * Viewmodel surface patch. Three jobs, all of them things a world surface does
@@ -242,9 +337,15 @@ export function applyViewmodelSurface(mat: THREE.MeshStandardMaterial, o: VmSurf
     // Near-neutral key: a warm rig on top of an already-warm sun pushed the
     // laminate furniture into saturated terracotta.
     shader.uniforms.uVmKey = { value: new THREE.Color(0xfaf6ee).multiplyScalar(5.2 * o.rigStrength) };
-    shader.uniforms.uVmFill = { value: new THREE.Color(0xb2c4d4).multiplyScalar(1.5 * o.rigStrength) };
+    shader.uniforms.uVmFill = {
+      value: new THREE.Color(0xb2c4d4).multiplyScalar(1.5 * o.rigStrength * (o.fillScale ?? 1)),
+    };
+    shader.uniforms.uVmSkyFloor = { value: o.skyFloor ?? 0.34 };
     shader.uniforms.uVmSpecW = { value: o.rigSpecular };
     shader.uniforms.uVmKeyScale = o.keyScale;
+    shader.uniforms.uVmFlash = o.flash;
+    shader.uniforms.uVmSunVis = o.sunVis;
+    shader.uniforms.uVmSheen = { value: o.sheen ?? 0 };
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
@@ -257,11 +358,29 @@ export function applyViewmodelSurface(mat: THREE.MeshStandardMaterial, o: VmSurf
         uniform vec3 uVmKey;
         uniform vec3 uVmFill;
         uniform float uVmSpecW;
-        uniform float uVmKeyScale;`
+        uniform float uVmKeyScale;
+        uniform vec4 uVmFlash;
+        uniform float uVmSunVis;
+        uniform float uVmSheen;
+        uniform float uVmSkyFloor;`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `// r = tint x wear, g = AO, b = tint (see VM_COLOR). Diffuse takes the
+        // tinted, worn value and the cavity AO, exactly what it used to get
+        // from the single multiplied channel.
+        diffuseColor.rgb *= vColor.r * vColor.g;`
       )
       .replace(
         '#include <lights_fragment_end>',
         `#include <lights_fragment_end>
+        // BODY SHADOW OF THE SCENE SUN (review wpnfix-0). At this point the
+        // direct terms hold ONLY the scene lights (the sun): the rig, fill and
+        // flash are added further down. The rig never receives the shadow map
+        // and no body exists to block the light, so a sun at the shooter's back
+        // lit every lens-facing cap at N.L ~0.9.
+        reflectedLight.directDiffuse *= uVmSunVis;
+        reflectedLight.directSpecular *= uVmSunVis;
         if (uVmGraze > 0.0) {
           float vmNV = abs(dot(geometryNormal, geometryViewDir));
           float vmFloor = mix(uVmFloor, 0.8, 1.0 - roughnessFactor);
@@ -275,9 +394,39 @@ export function applyViewmodelSurface(mat: THREE.MeshStandardMaterial, o: VmSurf
         // and handguard all resolve to one flat grey mass with no separation
         // between them. Cheap, and it is the single biggest readability win on
         // a part this cluttered.
-        float vmSky = 0.34 + 0.66 * (geometryNormal.y * 0.5 + 0.5);
-        reflectedLight.indirectDiffuse *= vmSky;
-        reflectedLight.indirectSpecular *= 0.5 + 0.5 * vmSky;
+        float vmSky = uVmSkyFloor + (1.0 - uVmSkyFloor) * (geometryNormal.y * 0.5 + 0.5);
+        // Cavity AO from its own vertex channel now reaches the AMBIENT and the
+        // ENV SPECULAR (specular-occlusion style), not just the diffuse albedo:
+        // on the metal, diffuse is a few per cent of what the camera sees, so
+        // an AO that only touched albedo never showed (review wpn-11).
+        float vmAO = vColor.g;
+        reflectedLight.indirectDiffuse *= vmSky * vmAO;
+        reflectedLight.indirectSpecular *= (0.5 + 0.5 * vmSky) * mix(1.0, vmAO, 0.85);
+        // The sky probe at grazing incidence is saturated blue; reflected at
+        // full chroma it reads as NAVY PAINT on a parkerised gun. Half-way to
+        // its own luminance keeps the energy and drops the paint.
+        float vmISL = dot(reflectedLight.indirectSpecular, vec3(0.2126, 0.7152, 0.0722));
+        reflectedLight.indirectSpecular = mix(reflectedLight.indirectSpecular, vec3(vmISL), 0.5);
+        // SPECULAR OCCLUSION FROM THE PLAIN TINT (review 1 blocker). tintGeo
+        // reaches diffuse and metal F0 only; the dielectric env term (DFG bias,
+        // independent of F0) still mirrored the bright sky at full strength, so
+        // the blackened rear-notch walls rendered as pale sky (luma 126 against
+        // a 152 post). Tinted-down parts lose their specular; the post bead
+        // (tint 5) clamps to 1 and stays bright.
+        // ENV ONLY (review wpnfix-4): applied to the direct sun and the rig
+        // specular too it left blackened parts with no channel that could show
+        // their form, and the hip rear sight rendered as a formless black block.
+        // The ADS notch finding was the env term alone (the rig half-vector
+        // gives N.H ~0.26 on the notch walls, so its lobe is ~0 there).
+        float vmTintSO = mix(0.18, 1.0, smoothstep(0.08, 0.7, vColor.b));
+        reflectedLight.indirectSpecular *= vmTintSO;
+        // BODY OCCLUSION of the env probe. A face turned toward the lens (the
+        // rear caps of ferrules, ribs and sight bases in the hip frame) mirrors
+        // the direction BEHIND the camera, which is the shooter's own chest and
+        // shoulders, not open sky; the probe returned full horizon sky there and
+        // every such cap rendered as a pale disc (~94 luma beside a 28 receiver).
+        vec3 vmR = reflect(-geometryViewDir, geometryNormal);
+        reflectedLight.indirectSpecular *= mix(1.0, 0.22, smoothstep(0.2, 0.85, vmR.z));
         // Camera-parented rig: constant directions in VIEW space, so the gun is
         // lit the same way whichever way the player faces. Added after the
         // horizon term on purpose — this rig is 40 cm from the surface, and
@@ -285,10 +434,29 @@ export function applyViewmodelSurface(mat: THREE.MeshStandardMaterial, o: VmSurf
         // wrong one for a light in the shooter's own hands.
         vec3 vmKeyL = normalize(vec3(-0.46, 0.70, 0.55));
         vec3 vmFillL = normalize(vec3(0.62, -0.30, 0.44));
-        float vmKd = max(dot(geometryNormal, vmKeyL), 0.0);
+        // Baked key self-shadow (vm-ao.ts bakeKeyShadow) rides in vColor.a.
+        #ifdef USE_COLOR_ALPHA
+        float vmKeyVis = vColor.a;
+        #else
+        float vmKeyVis = 1.0;
+        #endif
+        float vmKd = max(dot(geometryNormal, vmKeyL), 0.0) * vmKeyVis;
         float vmFd = max(dot(geometryNormal, vmFillL), 0.0);
+        // The rig key respects cavity AO too (a light in the shooter's hands
+        // does not reach under the support hand's fingers either).
+        float vmKeyAO = mix(1.0, vmAO, 0.7);
         reflectedLight.directDiffuse +=
-          uVmKeyScale * (uVmKey * vmKd + uVmFill * vmFd) * BRDF_Lambert(material.diffuseContribution);
+          vmKeyAO * uVmKeyScale * (uVmKey * vmKd + uVmFill * vmFd) * BRDF_Lambert(material.diffuseContribution);
+        // Muzzle flash as a shader light (was two scene PointLights): a warm
+        // point at the crown, inverse-square-ish, Lambert only.
+        if (uVmFlash.w > 0.001) {
+          vec3 vmFL = uVmFlash.xyz + vViewPosition;
+          float vmFd2 = dot(vmFL, vmFL);
+          vmFL *= inversesqrt(max(vmFd2, 1e-6));
+          float vmFF = uVmFlash.w * 0.55 / (0.02 + vmFd2 * 6.0);
+          reflectedLight.directDiffuse += vmKeyAO * vec3(1.0, 0.62, 0.3) * vmFF *
+            max(dot(geometryNormal, vmFL), 0.0) * BRDF_Lambert(material.diffuseContribution);
+        }
         // THE RIG'S SPECULAR LOBE IS CLAMPED, and this is not cosmetic.
         // Unclamped, the normalisation factor (vmPow+8)/25.13 reaches 41 at the
         // roughness floor the edge-wear term drives bevels to, and 41 x a 5.2x
@@ -302,19 +470,25 @@ export function applyViewmodelSurface(mat: THREE.MeshStandardMaterial, o: VmSurf
         float vmPow = clamp(2.0 / (vmA * vmA) - 2.0, 2.0, 220.0);
         float vmSpec = min(pow(max(dot(geometryNormal, vmH), 0.0), vmPow) * (vmPow + 8.0) / 25.13, 6.0);
         reflectedLight.directSpecular +=
-          material.specularColorBlended * (uVmKeyScale * uVmKey * (vmSpec * vmKd * uVmSpecW));`
+          material.specularColorBlended * (vmKeyAO * uVmKeyScale * uVmKey * (vmSpec * vmKd * uVmSpecW));`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        float vmWear = clamp((vColor.r - 1.0) * 2.2, 0.0, 1.0);
+        // Wear is r relative to the plain tint in b, so a tinted part keeps its
+        // own wear term and AO (now in g) no longer erases it.
+        float vmWear = clamp((vColor.r / max(vColor.b, 1e-3) - 1.0) * 2.2, 0.0, 1.0);
         // Floor raised 0.05 -> 0.16: below that the rig's specular exponent hits
         // its ceiling and every worn bevel on the gun turns mirror.
         roughnessFactor = clamp(roughnessFactor - vmWear * uVmWearRough, 0.16, 1.0);
-        // The viewmodel draws in the TRANSPARENT queue (it owns the last depth
-        // range in the frame — see viewmodel.ts), and the baked albedo carries
-        // HEIGHT in its alpha channel. Without this the gun would render at
-        // ~50% opacity.
+        // Blackened (tinted-down) parts lean matte, but only the very darkest
+        // and only part way (review wpnfix-4): the old blanket pull to 0.85 on
+        // every tint below 1 erased the bevel highlights that gave the rear
+        // sight and front-sight ears their shape.
+        roughnessFactor = mix(max(roughnessFactor, 0.6), roughnessFactor, smoothstep(0.08, 0.3, vColor.b));
+        // The baked albedo carries HEIGHT in its alpha channel. The rig is
+        // opaque now (viewmodel.ts), but keep alpha pinned to 1 so nothing
+        // downstream ever reads the height as coverage.
         diffuseColor.a = 1.0;`
       )
       .replace(
@@ -327,8 +501,12 @@ export function applyViewmodelSurface(mat: THREE.MeshStandardMaterial, o: VmSurf
         // anything above ~0.45 roughness and leaves it for burnished edges.
         float vmRimGate = clamp(pow(max(0.0, 1.0 - roughnessFactor), 4.0) * 3.0, 0.0, 1.0);
         float vmFres = saturate(1.0 - abs(dot(normal, normalize(vViewPosition))));
-        totalEmissiveRadiance += uVmRim * (pow(vmFres, 4.0) * uVmRimStrength * vmRimGate);`
+        totalEmissiveRadiance += uVmRim * (pow(vmFres, 4.0) * uVmRimStrength * vmRimGate);
+        // Cloth sheen: fibres catch light at grazing angles regardless of the
+        // weave's roughness. Tinted by the albedo so it reads as brighter cloth,
+        // not as a blue rim.
+        totalEmissiveRadiance += diffuseColor.rgb * (pow(vmFres, 3.0) * uVmSheen * uVmKeyScale);`
       );
   };
-  mat.customProgramCacheKey = () => `vm-${o.key}`;
+  mat.customProgramCacheKey = () => `vm-${o.key}-so5`;
 }

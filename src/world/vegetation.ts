@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { NoiseField, clamp, hash2, smoothstep, voronoiCell } from '../gen/noise';
-import { MAP_SIZE, terrainSurfaceY, type Heightfield } from '../gen/terraingen';
+import { HALF, MAP_SIZE, TERRAIN_STEP, type Heightfield } from '../gen/terraingen';
 import { makeBarkMaps, deadTreeGeometry } from '../gen/treegen';
 import {
   CLUMP_TILES, COVER_TILES, LEAF_TILES, SWATH_TILES,
@@ -15,11 +15,11 @@ import {
 } from '../gen/veg-trees';
 import {
   bladeMaterial, carpetMaterial, coverCardMaterial, foliageCardMaterial, foliageDepthMaterial,
-  type VegLightParams,
+  foliageLodUniforms, type FoliageLodUniforms, type VegLightParams,
 } from './veg-shaders';
 import { skyFillLift, sunDirectionFor, sunElevationFor } from './sky';
 import { footprintDist, type ShadowCaster } from './bld-shadow';
-import { parseBootParams, quality } from '../core/settings';
+import { parseBootParams, quality, qualityLevel, type QualityLevel } from '../core/settings';
 import type { PhysicsWorld } from '../player/physics';
 import type { System } from '../core/engine';
 
@@ -72,11 +72,33 @@ const NEAR_END = 21;
 // parseBootParams() picks the quality preset, so a const here would silently
 // capture the default and every preset below ultra would be a no-op.
 function nearPlace(): number { return 22.0 * quality.vegNear; }
+/**
+ * Near-band edges (veg-r1). The placed disc is centred on the CELL_N cell, not
+ * on the camera, so its edge can sit as close as nearPlace - CELL_N/sqrt(2) to
+ * the lens. Below ultra nearPlace() drops under NEAR_FULL, and the fixed
+ * (NEAR_FULL, NEAR_END) fade never shrank a blade before the disc ended in a
+ * hard ring with a bare band out to the card tier. Below ultra the blade fade
+ * is derived from that guaranteed reach and the mid cards fade in under it in
+ * the same proportions ultra uses. Ultra keeps the reviewed constants.
+ */
+function nearBandUltra(): boolean { return quality.vegNear >= 1; }
+function nearFadeOut(): THREE.Vector2 {
+  if (nearBandUltra()) return new THREE.Vector2(NEAR_FULL, NEAR_END);
+  const reach = Math.max(0.5, nearPlace() - CELL_N * 0.7071);
+  return new THREE.Vector2(Math.min(NEAR_FULL, 0.6 * reach), Math.min(NEAR_END, reach));
+}
+function midFadeIn(): THREE.Vector2 {
+  if (nearBandUltra()) return new THREE.Vector2(MID_IN0, MID_IN1);
+  const f = nearFadeOut();
+  return new THREE.Vector2(f.x * (MID_IN0 / NEAR_FULL), f.y * (MID_IN1 / NEAR_END));
+}
 const NEAR_PER_M2 = 3.9;
 /** Multiplier on near density at the camera, decaying to 1.0 by NEAR_DENSE_END. */
 const NEAR_DENSE_GAIN = 2.1;
 const NEAR_DENSE_START = 4.0;
 const NEAR_DENSE_END = 14.0;
+/** Culling-sphere pad around the near disc: tallest blade plus wind sway, metres. */
+const NEAR_CULL_PAD = 2.0;
 
 /** Mid ring: single-clump cards. Bands widened over cycle 2 so the hand-over
  *  spans 10 m instead of 7 — a short band is a readable ring. */
@@ -107,6 +129,72 @@ const MAX_TREES = 3000;
 const MAX_BUSHES = 5200;
 const TREE_SPACING = 5.0;
 const BUSH_SPACING = 4.0;
+/**
+ * Side of the square tiles the leaf-cluster cards are binned into, so the
+ * camera and the sun's shadow camera can frustum-cull them per tile. 100 m
+ * keeps the eye-level shadow fit box (~70 m deep) to a handful of tiles while
+ * the main pass stays well inside the draw-call budget.
+ */
+const WOODY_TILE = 100;
+/** Trunk skeleton tiles: coarser, three species per tile share the budget. */
+const TRUNK_TILE = 150;
+/**
+ * Bush-stem tiles: small where the stems are hidden past a distance (the hide
+ * is honoured tightly), coarse where they are never hidden (ultra), because
+ * there every extra tile is one more draw call and buys no extra culling worth
+ * having (stems cast no shadow, so only the main pass draws them).
+ */
+const STEM_TILE = 50;
+const STEM_TILE_NOHIDE = 150;
+/**
+ * Minimum instances a tile mesh must carry (crowns for cards, trees for
+ * trunks, bushes for stems). A smaller bin is folded into the nearest bin that
+ * meets it: a mesh for a handful of instances is a whole draw call (main AND
+ * shadow pass) for almost no geometry.
+ */
+const MIN_TILE_ITEMS = 12;
+/** Stem shrink band as multiples of treeDetailRadius (below ultra only). */
+const STEM_FADE = [0.55, 0.75] as const;
+/**
+ * Bounding-sphere pad, metres: canopy sway (vegWind peaks near 0.3 m) plus the
+ * LOD growth of an edge card (a 3.4 m half-extent card grown ~1.4x).
+ */
+const WOODY_SWAY_PAD = 2.0;
+/** Crown LOD band runs from treeDetailRadius out to this multiple of it. */
+const TREE_LOD_BAND = 1.5;
+/** Width of the key window a card shrinks over (must match FOLIAGE_LOD). */
+const TREE_LOD_SOFT = 0.1;
+/**
+ * Fraction of leaf-cluster cards a crown keeps past the LOD band. Read from a
+ * `treeLodKeep` quality dial when the preset table carries one; until then the
+ * per-preset fallback below. Ultra stays at 1 (no LOD) so review captures are
+ * unchanged. Below 1 it also switches on the bush-stem hide and the branch
+ * collapse. Only MEDIUM has been profiled and captured with it on; high and
+ * low stay at 1 until each is measured on its own (a nearer band with harder
+ * thinning measured ~1 ms WORSE at fields-low: grown survivor cards cost more
+ * fill than the trimmed vertices save).
+ */
+// Medium keeps 0.6 (survivors grown x1.24), not 0.5 (x1.35): the fix-up audit
+// read 0.5 as visibly chunkier crowns at 80-120 m, and an exact in-page A/B put
+// the GPU difference between the two inside the noise (+0.6 / 0.0 / -0.7 ms).
+const TREE_LOD_KEEP_FALLBACK: Record<QualityLevel, number> = { ultra: 1, high: 1, medium: 0.6, low: 1 };
+/** A review-capture boot (?shot=pose, not a bench). */
+function isShotBoot(): boolean {
+  const q = new URLSearchParams(location.search);
+  return q.has('shot') && !q.has('bench');
+}
+
+function treeLodKeep(): number {
+  // ?off=veglod: the ablation switch (same convention as main.ts ?off=).
+  const q = new URLSearchParams(location.search);
+  const off = q.get('off') ?? '';
+  if (off.split(',').includes('veglod')) return 1;
+  // ?veglodkeep=0.7: measure a preset with the LOD on before adopting it.
+  const ask = parseFloat(q.get('veglodkeep') ?? '');
+  if (ask > 0 && ask <= 1) return ask;
+  const dial = (quality as unknown as { treeLodKeep?: number }).treeLodKeep;
+  return typeof dial === 'number' ? dial : TREE_LOD_KEEP_FALLBACK[qualityLevel];
+}
 
 /** Per-archetype share of the near cap (sums above 1 on purpose: headroom). */
 const NEAR_SHARE: Record<CoverKind, number> = {
@@ -145,13 +233,20 @@ function inFootprint(fps: readonly Footprint[], x: number, z: number): boolean {
   return false;
 }
 
+/** Cell key: the map spans +-75 cells of 8 m, far inside the 4096 offset. */
+function footprintKey(cx: number, cz: number): number {
+  return (cx + 2048) * 4096 + (cz + 2048);
+}
+
 /**
  * Uniform grid over the footprints so a placement candidate tests only the
  * handful of casters that can reach its cell. Built once; a footprint is
  * registered in every cell its margin-expanded extent overlaps.
  */
 class FootprintIndex {
-  private readonly cells = new Map<string, Footprint[]>();
+  // Numeric keys: a template-string key per placement survivor was a string
+  // allocation in the hottest loop of every rebuild.
+  private readonly cells = new Map<number, Footprint[]>();
 
   constructor(fps: readonly Footprint[]) {
     for (const f of fps) {
@@ -162,7 +257,7 @@ class FootprintIndex {
       const z1 = Math.floor((f.z + reach) / FOOTPRINT_CELL);
       for (let cz = z0; cz <= z1; cz++) {
         for (let cx = x0; cx <= x1; cx++) {
-          const key = `${cx},${cz}`;
+          const key = footprintKey(cx, cz);
           let list = this.cells.get(key);
           if (!list) {
             list = [];
@@ -176,7 +271,7 @@ class FootprintIndex {
 
   blocked(x: number, z: number): boolean {
     if (this.cells.size === 0) return false;
-    const list = this.cells.get(`${Math.floor(x / FOOTPRINT_CELL)},${Math.floor(z / FOOTPRINT_CELL)}`);
+    const list = this.cells.get(footprintKey(Math.floor(x / FOOTPRINT_CELL), Math.floor(z / FOOTPRINT_CELL)));
     return list ? inFootprint(list, x, z) : false;
   }
 }
@@ -200,6 +295,56 @@ class FootprintIndex {
 // terrainSurfaceY now lives in gen/terraingen.ts, next to the heightfield it
 // reconstructs, so the carpet, the contact decals and anything else that has to
 // lie on the ground share ONE definition of where the ground is.
+
+/** Lattice nodes per side of the terrain mesh (MAP_SIZE / TERRAIN_STEP + 1). */
+const LAT_N = Math.round(MAP_SIZE / TERRAIN_STEP) + 1;
+
+/**
+ * terrainSurfaceY with the lattice-node heights CACHED (perf pass, 2026-10-13).
+ *
+ * The carpet reconstructs the exact terrain triangle for ~3,400 vertices inside
+ * CARPET_EXACT_R on every 6 m cell crossing, and each reconstruction cost 3-4
+ * uncached analytic hf.height calls (22-37 noise octaves plus a road scan): a
+ * main-thread hitch on every crossing of a moving camera. The mesh only ever
+ * samples hf.height at the fixed 2.34 m lattice nodes, so caching those nodes
+ * (Float64, so the values are bit-identical to terraingen's) makes a crossing
+ * pay only for nodes it has never visited. Same formula, same operand order as
+ * gen/terraingen.ts terrainSurfaceY, which this lane does not own.
+ */
+class LatticeHeights {
+  private readonly h = new Float64Array(LAT_N * LAT_N).fill(NaN);
+  /** Profiler A/B only: evaluate every node uncached, as terrainSurfaceY does. */
+  bypass = false;
+  constructor(private readonly hf: Heightfield) {}
+
+  private node(i: number, j: number): number {
+    if (this.bypass || i < 0 || j < 0 || i >= LAT_N || j >= LAT_N) {
+      return this.hf.height(-HALF + i * TERRAIN_STEP, -HALF + j * TERRAIN_STEP);
+    }
+    const k = j * LAT_N + i;
+    let v = this.h[k];
+    if (v !== v) {
+      v = this.hf.height(-HALF + i * TERRAIN_STEP, -HALF + j * TERRAIN_STEP);
+      this.h[k] = v;
+    }
+    return v;
+  }
+
+  surfaceY(x: number, z: number): number {
+    const gx = (x + HALF) / TERRAIN_STEP;
+    const gz = (z + HALF) / TERRAIN_STEP;
+    const i = Math.floor(gx);
+    const j = Math.floor(gz);
+    const u = gx - i;
+    const v = gz - j;
+    const a = this.node(i, j);
+    const b = this.node(i + 1, j);
+    const c = this.node(i, j + 1);
+    if (u + v <= 1) return a + (b - a) * u + (c - a) * v;
+    const d = this.node(i + 1, j + 1);
+    return d + (b - d) * (1 - v) + (c - d) * (1 - u);
+  }
+}
 
 /** Crop families, mirrored from the terrain shader's parcelTint(). */
 function parcelTint(t: number): [number, number, number] {
@@ -457,6 +602,20 @@ interface CoverTier {
   n: number;
 }
 
+/** Floats per cached card: y, scaleX, scaleY, rand, dry, shade, dens, tile, tint rgb. */
+const CARD_REC = 11;
+
+/** One 24 m cell's card placements, independent of the disc centre. */
+interface CardCell {
+  cx: number;
+  cz: number;
+  n: number;
+  /** World x, z per card (float64: the disc test reads them, as scatter() does). */
+  xz: Float64Array;
+  /** CARD_REC floats per card. */
+  rec: Float32Array;
+}
+
 interface PlacedTree {
   x: number; z: number; y: number; h: number;
   yaw: number; leanX: number; leanZ: number; seed: number;
@@ -466,9 +625,29 @@ export class Vegetation implements System {
   readonly group = new THREE.Group();
   private mask: VegetationMask;
   private materials: THREE.ShaderMaterial[] = [];
+  /** Per-tile leaf-cluster meshes (see plantWoody). */
+  private readonly cardTiles: { mesh: THREE.InstancedMesh; n: number; keepN: number }[] = [];
+  private lod: FoliageLodUniforms | null = null;
+  /** Main-thread cost of the camera-following rebuilds, read by tools/_veg-cpu.mjs. */
+  readonly cpu = {
+    near: { ms: 0, n: 0, max: 0 },
+    carpet: { ms: 0, n: 0, max: 0 },
+    cards: { ms: 0, n: 0, max: 0 },
+  };
+  private readonly stemTiles: THREE.InstancedMesh[] = [];
+  /** Shared shrink / branch-collapse bands (uniforms, so the profiler can A/B them in-page). */
+  private readonly stemShrinkU: THREE.IUniform<THREE.Vector2> = { value: new THREE.Vector2(1e6, 1e6 + 1) };
+  private readonly branchFadeU: THREE.IUniform<THREE.Vector2> = { value: new THREE.Vector2(1e6, 1e6 + 1) };
+  private readonly trunkTiles: {
+    mesh: THREE.InstancedMesh; near: THREE.BufferGeometry; far: THREE.BufferGeometry; end: number;
+  }[] = [];
+  private stemFar = Infinity;
   private near: Partial<Record<CoverKind, CoverTier>> = {};
   private mid!: CoverTier;
   private far!: CoverTier;
+  /** Per-cell placement cache of the two card tiers (see fillCards). */
+  private readonly midCells = new Map<number, CardCell>();
+  private readonly farCells = new Map<number, CardCell>();
   private carpet!: THREE.Mesh;
   private carpetPos!: THREE.BufferAttribute;
   private carpetNrm!: THREE.BufferAttribute;
@@ -489,6 +668,24 @@ export class Vegetation implements System {
 
   /** Building/prop footprints (world/buildings.ts); nothing is planted inside. */
   private readonly footprints: FootprintIndex;
+  private readonly lattice: LatticeHeights;
+  /** Main-camera position for distance LOD evaluated in the SHADOW pass. */
+  private readonly eyeU: THREE.IUniform<THREE.Vector3> = { value: new THREE.Vector3() };
+  /** Wind clock: frame-stepped in captures (byte-reproducible), wall clock in play. */
+  private readonly frameClock = isShotBoot();
+  private frame = 0;
+  /** One-shot near-band fill report (pre-veg-7): n/cap per kind on the first fill. */
+  private nearCapLogged = false;
+  private time = 0;
+  /**
+   * Profiler A/B switches. Plain fields read in-frame; exposed (with the tile
+   * lists and uniforms) as window.__VEG__ only in capture/profiling boots
+   * (?shot= or ?prof), never in normal play.
+   */
+  private readonly dbg = {
+    noTrim: false, noTrimCards: false, noTrimTrunks: false, noTrimStems: false, fullUpload: false,
+    noCardCache: false,
+  };
 
   constructor(
     private hf: Heightfield,
@@ -498,6 +695,8 @@ export class Vegetation implements System {
     footprints: readonly Footprint[] = []
   ) {
     this.footprints = new FootprintIndex(footprints);
+    this.lattice = new LatticeHeights(hf);
+    this.group.name = 'vegetation';
     // The mask's soft proximity thinning (a 20 m falloff the hard footprints
     // do not provide) is built from the tagged colliders.
     const buildings: BuildingDisc[] = physics
@@ -510,6 +709,7 @@ export class Vegetation implements System {
 
     this.mask = new VegetationMask(hf, seed, buildings);
     this.light = buildLight();
+    this.branchFadeU.value.set(quality.treeDetailRadius, quality.treeDetailRadius * TREE_LOD_BAND);
 
     const coverAtlas = makeCoverAtlas(seed + 11);
     const leafAtlas = makeLeafAtlas(seed + 29);
@@ -519,6 +719,33 @@ export class Vegetation implements System {
     this.buildCards(coverAtlas.tex, coverAtlas.mean);
     this.buildCarpet(canopy);
     this.plantWoody(leafAtlas, physics, seed);
+
+    // Every vegetation object is static at the origin (instances and the
+    // carpet carry world-space data), so their matrices are computed once and
+    // the per-render matrix walk skips the whole group (~300 tile meshes).
+    this.group.updateMatrixWorld(true);
+    this.group.traverse((o) => { o.matrixAutoUpdate = false; o.matrixWorldAutoUpdate = false; });
+
+    if (isShotBoot() || new URLSearchParams(location.search).has('prof')) {
+      // In-page A/B hook for the perf lane's profiler (uniform sweeps, one boot).
+      // The switches live on this.dbg, so the profiler's writes reach the frame.
+      (window as unknown as Record<string, unknown>).__VEG__ = Object.assign(this.dbg, {
+        lod: this.lod, tiles: this.cardTiles, group: this.group, cpu: this.cpu,
+        lattice: this.lattice, groundY: (x: number, z: number) => this.mask.heightAt(x, z),
+        stemShrink: this.stemShrinkU, branchFade: this.branchFadeU, trunkTiles: this.trunkTiles,
+        // Card-cache exactness check: legacy vs cached placement, element for element.
+        cardFill: (x: number, z: number, legacy: boolean, snapOut = true) => {
+          const t0 = performance.now();
+          if (legacy) this.fillCardsLegacy(x, z); else this.fillCards(x, z);
+          const ms = performance.now() - t0;
+          if (!snapOut) return { ms };
+          const snap = (t: CoverTier) => [t.mesh.instanceMatrix, t.rand, t.dry, t.shade, t.dens, t.tile!, t.tint]
+            .map((a) => Array.from((a.array as Float32Array).subarray(0, t.n * a.itemSize)));
+          return { ms, mid: { n: this.mid.n, a: snap(this.mid) }, far: { n: this.far.n, a: snap(this.far) },
+            cells: this.midCells.size + this.farCells.size };
+        },
+      });
+    }
   }
 
   // --- construction --------------------------------------------------------
@@ -560,12 +787,15 @@ export class Vegetation implements System {
         // read as black paper scraps scattered over a bright field.
         thatch: new THREE.Color(0.152, 0.120, 0.078),
         fadeIn: new THREE.Vector2(-2, -1),
-        fadeOut: new THREE.Vector2(NEAR_FULL, NEAR_END),
+        fadeOut: nearFadeOut(),
         windAmp: kind === 'dock' || kind === 'fern' ? 0.45 : 1.0,
       });
       this.materials.push(mat);
       const mesh = new THREE.InstancedMesh(geo, mat, n);
-      mesh.frustumCulled = false;
+      mesh.name = 'veg-near';
+      // Culled against the sphere refreshNear sets around the placed disc.
+      mesh.frustumCulled = true;
+      mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
       mesh.castShadow = false;
       mesh.receiveShadow = true;
       mesh.count = 0;
@@ -627,7 +857,7 @@ export class Vegetation implements System {
     };
 
     this.mid = make(
-      midCap, new THREE.Vector2(MID_IN0, MID_IN1), new THREE.Vector2(MID_OUT0, MID_OUT1),
+      midCap, midFadeIn(), new THREE.Vector2(MID_OUT0, MID_OUT1),
       0.85, 3.0, new THREE.Vector2(0.14, 0.48)
     );
     // The far tier is pulled hard toward the ground colour: past ~80 m a clump
@@ -637,6 +867,8 @@ export class Vegetation implements System {
       farCap, new THREE.Vector2(FAR_IN0, FAR_IN1), new THREE.Vector2(FAR_OUT0, FAR_OUT1),
       0.5, 3.4, new THREE.Vector2(0.40, 0.66)
     );
+    this.mid.mesh.name = 'veg-mid';
+    this.far.mesh.name = 'veg-far';
   }
 
   private buildCarpet(canopy: THREE.Texture): void {
@@ -687,6 +919,7 @@ export class Vegetation implements System {
     this.carpet = new THREE.Mesh(geo, mat);
     this.carpet.frustumCulled = false;
     this.carpet.renderOrder = -1;
+    this.carpet.name = 'veg-carpet';
     this.group.add(this.carpet);
   }
 
@@ -732,15 +965,26 @@ export class Vegetation implements System {
   }
 
   private refreshNear(): void {
+    const t0 = performance.now();
+    const did = this.refreshNearImpl();
+    if (did) acc(this.cpu.near, performance.now() - t0);
+  }
+
+  private refreshNearImpl(): boolean {
+    // (A camera-altitude skip of this band was tried in the perf pass and
+    // removed in its fix-up: no player camera gets high enough for it to fire,
+    // so it only flattered the bench orbit, and the band's fades are horizontal
+    // so the blades under a high camera are not actually out of view.)
     const ccx = Math.floor(this.camera.position.x / CELL_N);
     const ccz = Math.floor(this.camera.position.z / CELL_N);
-    if (ccx === this.lastNearX && ccz === this.lastNearZ) return;
+    if (ccx === this.lastNearX && ccz === this.lastNearZ) return false;
     this.lastNearX = ccx;
     this.lastNearZ = ccz;
     const centreX = (ccx + 0.5) * CELL_N;
     const centreZ = (ccz + 0.5) * CELL_N;
 
     for (const kind of COVER_KINDS) this.near[kind]!.n = 0;
+    let minY = Infinity, maxY = -Infinity;
 
     // Instances per cell so the disc lands on the target density. The 2-octave
     // density mask below then removes 30-55% of them in clusters, which is what
@@ -771,7 +1015,9 @@ export class Vegetation implements System {
         (1 - 1 / NEAR_DENSE_GAIN) * (1 - smoothstep(NEAR_DENSE_START, NEAR_DENSE_END, dNear)))
         // ...and thinned again across the band where the tier is already
         // shrinking its instances toward zero, which is invisible and free.
-        * (1 - 0.55 * smoothstep(NEAR_FULL, nearPlace(), dNear));
+        // dNear is measured from the disc centre, so the band is too; the
+        // min() keeps edge0 < edge1 below ultra (it equals NEAR_FULL at ultra).
+        * (1 - 0.55 * smoothstep(Math.min(NEAR_FULL, 0.6 * nearPlace()), nearPlace(), dNear));
       const dens = g * (0.46 + 0.54 * vig) * (0.42 + 0.72 * cn);
       if (hash2(k * 7 + 3, Math.floor(x * 4.1) * 733 + Math.floor(z * 4.1) * 269, 77) > dens * grade) return false;
       // After the density roll (which discards most candidates) and against
@@ -786,8 +1032,10 @@ export class Vegetation implements System {
       // ring; the grid height beyond that, where it is a fraction of a degree.
       const ex = x - centreX, ez = z - centreZ;
       const y = ex * ex + ez * ez < 196
-        ? terrainSurfaceY(this.hf, x, z)
+        ? this.lattice.surfaceY(x, z)
         : this.mask.heightAt(x, z);
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
       const size = COVER_SIZE[kind];
       const r0 = hash2(k, Math.floor(x * 3) ^ Math.floor(z * 5), 79);
       const r1 = hash2(k + 7, Math.floor(x) + Math.floor(z), 83);
@@ -829,28 +1077,190 @@ export class Vegetation implements System {
       return true;
     });
 
+    // One culling sphere around the placed disc (pad: blade height + sway), so
+    // a camera looking away from the ground under it (a hilltop vista, the
+    // bench orbit) skips the band's vertex work. Culling only: no pixel moves.
+    if (maxY >= minY) {
+      const halfY = (maxY - minY) * 0.5 + NEAR_CULL_PAD;
+      const r = Math.hypot(nearPlace() + NEAR_CULL_PAD, halfY);
+      for (const kind of COVER_KINDS) {
+        const m = this.near[kind]!.mesh;
+        (m.boundingSphere ??= new THREE.Sphere()).set(
+          this.tmpN.set(centreX, (minY + maxY) * 0.5, centreZ), r
+        );
+      }
+    }
+    // A kind that fills its cap is truncated in scan order, which thins one
+    // side of the disc; log the fill once so the medium/low bench can show it.
+    if (!this.nearCapLogged) {
+      this.nearCapLogged = true;
+      console.info('[veg] near n/cap ' + COVER_KINDS
+        .map((k) => `${k} ${this.near[k]!.n}/${this.near[k]!.cap}`).join(', '));
+    }
     for (const kind of COVER_KINDS) {
       const t = this.near[kind]!;
       t.mesh.count = t.n;
-      t.mesh.instanceMatrix.needsUpdate = true;
-      t.rand.needsUpdate = true;
-      t.dry.needsUpdate = true;
-      t.shade.needsUpdate = true;
-      t.dens.needsUpdate = true;
-      t.tint.needsUpdate = true;
+      uploadTier(t, this.dbg.fullUpload);
     }
+    const tc = performance.now();
     this.refreshCarpet(centreX, centreZ);
+    acc(this.cpu.carpet, performance.now() - tc);
+    return true;
   }
 
   private refreshCards(): void {
+    const t0 = performance.now();
+    if (this.refreshCardsImpl()) acc(this.cpu.cards, performance.now() - t0);
+  }
+
+  private refreshCardsImpl(): boolean {
     const ccx = Math.floor(this.camera.position.x / CELL_F);
     const ccz = Math.floor(this.camera.position.z / CELL_F);
-    if (ccx === this.lastFarX && ccz === this.lastFarZ) return;
+    if (ccx === this.lastFarX && ccz === this.lastFarZ) return false;
     this.lastFarX = ccx;
     this.lastFarZ = ccz;
-    const centreX = (ccx + 0.5) * CELL_F;
-    const centreZ = (ccz + 0.5) * CELL_F;
+    this.fillCards((ccx + 0.5) * CELL_F, (ccz + 0.5) * CELL_F);
+    return true;
+  }
 
+  /**
+   * Rebuilds both card tiers around a centre from a per-cell cache. A card
+   * tier's placement does not depend on where its disc is centred (no distance
+   * grading, unlike the near band), so a 24 m crossing only places the cells
+   * entering the disc and copies the rest from what they placed last time.
+   * Same cell order, candidate order, disc test and cap as placing from
+   * scratch (fillCardsLegacy), so the instance arrays come out identical; the
+   * profiler's card check compares the two element for element.
+   */
+  private fillCards(centreX: number, centreZ: number): void {
+    if (this.dbg.noCardCache) { this.midCells.clear(); this.farCells.clear(); }
+    this.fillCardTier(this.mid, this.midCells, MID_PLACE, MID_PER_M2, CLUMP_TILES, 3, 1.05, 1.02, 1.15, centreX, centreZ);
+    // Swathes are WIDE and LOW (see fillCardsLegacy for the reasoning).
+    this.fillCardTier(this.far, this.farCells, FAR_PLACE, FAR_PER_M2, SWATH_TILES, 17, 2.8, 1.24, 1.55, centreX, centreZ);
+  }
+
+  private fillCardTier(
+    tier: CoverTier, cache: Map<number, CardCell>, radius: number, perM2: number,
+    tiles: number[], salt: number, wMul: number, hMul: number, maxH: number,
+    centreX: number, centreZ: number,
+  ): void {
+    const cell = CELL_F;
+    const perCell = Math.max(6, Math.round(perM2 * cell * cell * 1.85 * quality.grassDensity));
+    const ccx = Math.floor(centreX / cell);
+    const ccz = Math.floor(centreZ / cell);
+    const span = Math.ceil(radius / cell) + 1;
+    const r2 = radius * radius;
+    const mat = tier.mesh.instanceMatrix.array as Float32Array;
+    const rand = tier.rand.array as Float32Array;
+    const dry = tier.dry.array as Float32Array;
+    const shade = tier.shade.array as Float32Array;
+    const dens = tier.dens.array as Float32Array;
+    const tile = tier.tile!.array as Float32Array;
+    const tint = tier.tint.array as Float32Array;
+    let n = 0;
+    fill: for (let dz = -span; dz <= span; dz++) {
+      for (let dx = -span; dx <= span; dx++) {
+        const cx = ccx + dx;
+        const cz = ccz + dz;
+        // Skip cells that cannot touch the disc (the same test as scatter()).
+        const nx = Math.max(cx * cell, Math.min(centreX, (cx + 1) * cell));
+        const nz = Math.max(cz * cell, Math.min(centreZ, (cz + 1) * cell));
+        const ddx = nx - centreX, ddz = nz - centreZ;
+        if (ddx * ddx + ddz * ddz > r2) continue;
+        const key = footprintKey(cx, cz);
+        let c = cache.get(key);
+        if (!c) {
+          c = this.placeCardCell(cx, cz, perCell, tiles, salt, wMul, hMul, maxH);
+          cache.set(key, c);
+        }
+        const xz = c.xz, rec = c.rec;
+        for (let i = 0; i < c.n; i++) {
+          const ex = xz[i * 2] - centreX, ez = xz[i * 2 + 1] - centreZ;
+          if (ex * ex + ez * ez > r2) continue;
+          if (n >= tier.cap) break fill;
+          const o = i * CARD_REC, m = n * 16;
+          // Scale + translation only (the cards carry no rotation): exactly
+          // what Object3D.updateMatrix() composes for a zero Euler.
+          mat[m] = rec[o + 1]; mat[m + 1] = 0; mat[m + 2] = 0; mat[m + 3] = 0;
+          mat[m + 4] = 0; mat[m + 5] = rec[o + 2]; mat[m + 6] = 0; mat[m + 7] = 0;
+          mat[m + 8] = 0; mat[m + 9] = 0; mat[m + 10] = 1; mat[m + 11] = 0;
+          mat[m + 12] = xz[i * 2]; mat[m + 13] = rec[o]; mat[m + 14] = xz[i * 2 + 1]; mat[m + 15] = 1;
+          rand[n] = rec[o + 3];
+          dry[n] = rec[o + 4];
+          shade[n] = rec[o + 5];
+          dens[n] = rec[o + 6];
+          tile[n] = rec[o + 7];
+          tint[n * 3] = rec[o + 8];
+          tint[n * 3 + 1] = rec[o + 9];
+          tint[n * 3 + 2] = rec[o + 10];
+          n++;
+        }
+      }
+    }
+    tier.n = n;
+    tier.mesh.count = n;
+    uploadTier(tier, this.dbg.fullUpload);
+    // Forget cells well outside the disc, so the cache stays a ring around the
+    // player instead of growing with every field crossed.
+    const keep = radius + 2 * cell;
+    for (const [key, c] of cache) {
+      const nx = Math.max(c.cx * cell, Math.min(centreX, (c.cx + 1) * cell));
+      const nz = Math.max(c.cz * cell, Math.min(centreZ, (c.cz + 1) * cell));
+      if ((nx - centreX) ** 2 + (nz - centreZ) ** 2 > keep * keep) cache.delete(key);
+    }
+  }
+
+  /**
+   * Every card one cell places, in candidate order, ignoring the disc and the
+   * tier cap (both depend on the centre and are applied on copy). The body is
+   * the placement callback of fillCardsLegacy, minus those two tests.
+   */
+  private placeCardCell(
+    cx: number, cz: number, perCell: number,
+    tiles: number[], salt: number, wMul: number, hMul: number, maxH: number,
+  ): CardCell {
+    const cell = CELL_F;
+    const xz: number[] = [];
+    const rec: number[] = [];
+    for (let k = 0; k < perCell; k++) {
+      // Candidate position: identical to scatter().
+      const hx = hash2(cx * 6151 + k * 3, cz * 3079 + salt * 17, 71);
+      const hz = hash2(cx * 2749 - k * 5, cz * 8221 + salt * 23, 73);
+      const x = cx * cell + hx * cell;
+      const z = cz * cell + hz * cell;
+      const g = this.mask.sample(this.mask.grass, x, z);
+      if (g <= 0.02) continue;
+      const vig = this.mask.sample(this.mask.vigor, x, z);
+      const dryV = this.mask.sample(this.mask.dry, x, z);
+      const cn = smoothstep(0.25, 0.85, clumpNoise(x, z));
+      const dn = g * (0.50 + 0.50 * vig) * (0.34 + 0.86 * cn);
+      if (hash2(k * 7 + 3, Math.floor(x * 4.1) * 733 + Math.floor(z * 4.1) * 269, 77 + salt) > dn) continue;
+      if (this.footprints.blocked(x, z)) continue;
+      const y = this.mask.heightAt(x, z);
+      const r0 = hash2(k * 11 + 1, Math.floor(x * 3.7) * 401 + Math.floor(z * 3.7) * 97, 79 + salt);
+      const r1 = hash2(k * 13 + 5, Math.floor(x * 2.3) * 613 + Math.floor(z * 2.3) * 151, 83 + salt);
+      const sc = 0.55 + r0 * 0.80;
+      const hh = Math.min(maxH, sc * hMul * (0.66 + 0.62 * vig) * (0.62 + 0.68 * cn));
+      const roll = hash2(k * 17 + 11, Math.floor(x * 1.7) * 877 + Math.floor(z * 1.7) * 191, 97 + salt);
+      this.mask.tintAt(x, z, this.tmpT);
+      xz.push(x, z);
+      rec.push(
+        y - 0.12,
+        sc * wMul * (0.82 + r1 * 0.46), hh,
+        r1, dryV, this.mask.shadeAt(x, z), clamp(cn * 1.15, 0, 1),
+        pickTile(tiles, roll, dryV, vig),
+        this.tmpT.x, this.tmpT.y, this.tmpT.z,
+      );
+    }
+    return { cx, cz, n: xz.length / 2, xz: new Float64Array(xz), rec: new Float32Array(rec) };
+  }
+
+  /**
+   * The from-scratch card placement. Not called in play: it is the reference
+   * the per-cell cache (fillCards) must reproduce exactly, kept so the
+   * profiler's card check can prove it after any edit to either path.
+   */
+  private fillCardsLegacy(centreX: number, centreZ: number): void {
     const fill = (
       tier: CoverTier, cell: number, radius: number, perM2: number,
       tiles: number[], salt: number, wMul: number, hMul: number, maxH: number
@@ -906,13 +1316,7 @@ export class Vegetation implements System {
         return true;
       });
       tier.mesh.count = tier.n;
-      tier.mesh.instanceMatrix.needsUpdate = true;
-      tier.rand.needsUpdate = true;
-      tier.dry.needsUpdate = true;
-      tier.shade.needsUpdate = true;
-      tier.dens.needsUpdate = true;
-      tier.tint.needsUpdate = true;
-      tier.tile!.needsUpdate = true;
+      uploadTier(tier, this.dbg.fullUpload);
     };
 
     fill(this.mid, CELL_F, MID_PLACE, MID_PER_M2, CLUMP_TILES, 3, 1.05, 1.02, 1.15);
@@ -942,7 +1346,7 @@ export class Vegetation implements System {
         // lift grows with distance so the sheet can never sink under the mesh.
         // The exact band was widened 60 -> 100 m now that polygonOffset is gone
         // and the lift is the only thing holding the sheet above the mesh.
-        const y = (rad < CARPET_EXACT_R ? terrainSurfaceY(this.hf, x, z) : this.mask.heightAt(x, z))
+        const y = (rad < CARPET_EXACT_R ? this.lattice.surfaceY(x, z) : this.mask.heightAt(x, z))
           + 0.030 + rad * 0.0026;
         pos[p * 3] = x; pos[p * 3 + 1] = y; pos[p * 3 + 2] = z;
         this.mask.normalAt(x, z, this.tmpN);
@@ -1136,14 +1540,42 @@ export class Vegetation implements System {
         roughness: 0.92,
         metalness: 0,
       });
-      groundTrunk(trunkMat);
-      const trunks = new THREE.InstancedMesh(treeSkeleton(species, seed + 77).geo, trunkMat, list.length);
-      trunks.castShadow = true;
-      trunks.receiveShadow = true;
-      list.forEach((t, i) => trunks.setMatrixAt(i, rootMatrix(t)));
-      trunks.instanceMatrix.needsUpdate = true;
-      trunks.computeBoundingSphere();
-      this.group.add(trunks);
+      // Below the ultra budget the branches collapse onto their axes over the
+      // crown LOD band (a primary is ~3 px wide there and sits inside the
+      // crown), and a tile wholly past the band draws the trunk limb alone.
+      const branchFar = treeLodKeep() < 1 ? this.branchFadeU.value : undefined;
+      groundTrunk(trunkMat, undefined, branchFar ? this.branchFadeU : undefined);
+      // The shadow pass must collapse the same branches, or the sun keeps
+      // drawing full limbs the beauty pass has already folded away. Distance is
+      // the MAIN camera's (eyeU), never the shadow camera's cameraPosition.
+      const trunkDepth = branchFar ? trunkDepthMaterial(this.branchFadeU, this.eyeU) : undefined;
+      // Tiled like the leaf cards (perf pass): one island-wide instanced draw
+      // could not be culled by the camera or the sun's shadow fit box, so all
+      // ~3000 skeletons (~190 tris each) were drawn twice a frame. Each tile
+      // shares the species prototype geometry and material.
+      const skel = treeSkeleton(species, seed + 77);
+      const geo = skel.geo;
+      let geoFar: THREE.BufferGeometry | null = null;
+      if (branchFar) {
+        geoFar = new THREE.BufferGeometry();
+        for (const [name, attr] of Object.entries(geo.attributes)) geoFar.setAttribute(name, attr);
+        geoFar.setIndex(geo.index);
+        geoFar.boundingSphere = geo.boundingSphere;
+        geoFar.setDrawRange(0, skel.trunkIndexCount);
+      }
+      for (const bin of binByTile(list, TRUNK_TILE, (t) => t.x, (t) => t.z)) {
+        const trunks = new THREE.InstancedMesh(geo, trunkMat, bin.length);
+        trunks.userData.strays = STRAY_BINS.has(bin);
+        if (trunkDepth) trunks.customDepthMaterial = trunkDepth;
+        if (geoFar) this.trunkTiles.push({ mesh: trunks, near: geo, far: geoFar, end: branchFar!.y });
+        trunks.name = 'veg-trunk';
+        trunks.castShadow = true;
+        trunks.receiveShadow = true;
+        bin.forEach((t, i) => trunks.setMatrixAt(i, rootMatrix(t)));
+        trunks.instanceMatrix.needsUpdate = true;
+        trunks.computeBoundingSphere();
+        this.group.add(trunks);
+      }
     }
 
     if (dead.length > 0) {
@@ -1160,6 +1592,7 @@ export class Vegetation implements System {
       });
       groundTrunk(deadMat);
       const snags = new THREE.InstancedMesh(deadTreeGeometry(seed + 421), deadMat, dead.length);
+      snags.name = 'veg-snag';
       snags.castShadow = true;
       snags.receiveShadow = true;
       dead.forEach((t, i) => snags.setMatrixAt(i, rootMatrix(t)));
@@ -1223,76 +1656,192 @@ export class Vegetation implements System {
       const stemMat = new THREE.MeshStandardMaterial({
         color: 0x6e675c, roughness: 0.95, metalness: 0,
       });
-      groundTrunk(stemMat);
-      const stems = new THREE.InstancedMesh(
-        bushBranchGeometry(BUSH_VARIANTS[1], seed + 909), stemMat, bushes.length
-      );
-      stems.castShadow = false;
-      stems.receiveShadow = true;
-      bushes.forEach((b, i) => {
-        e.set(0, b.yaw, 0, 'YXZ');
-        q.setFromEuler(e);
-        pos.set(b.x, b.y - 0.10, b.z);
-        scl.setScalar(b.s);
-        stems.setMatrixAt(i, new THREE.Matrix4().compose(pos, q, scl));
-      });
-      stems.instanceMatrix.needsUpdate = true;
-      stems.computeBoundingSphere();
-      this.group.add(stems);
+      // Perf pass: the stems were one island-wide draw of ~5200 x 60 tris
+      // (~2 ms at fields-low) for geometry that is buried inside its own crown
+      // and a centimetre or two thick. They are now tiled for culling and,
+      // below the ultra budget, shrink to their root over a band ending at
+      // STEM_FADE[1] x treeDetailRadius (a 4 cm stem there is under a pixel);
+      // a tile wholly past the band is not drawn at all.
+      const stemFar = treeLodKeep() < 1 ? quality.treeDetailRadius * STEM_FADE[1] : Infinity;
+      this.stemShrinkU.value.set(quality.treeDetailRadius * STEM_FADE[0], stemFar);
+      groundTrunk(stemMat, stemFar < Infinity ? this.stemShrinkU : undefined);
+      const stemGeo = bushBranchGeometry(BUSH_VARIANTS[1], seed + 909);
+      const stemTile = stemFar < Infinity ? STEM_TILE : STEM_TILE_NOHIDE;
+      for (const bin of binByTile(bushes, stemTile, (b) => b.x, (b) => b.z)) {
+        const stems = new THREE.InstancedMesh(stemGeo, stemMat, bin.length);
+        stems.userData.strays = STRAY_BINS.has(bin);
+        stems.name = 'veg-stem';
+        stems.castShadow = false;
+        stems.receiveShadow = true;
+        bin.forEach((b, i) => {
+          e.set(0, b.yaw, 0, 'YXZ');
+          q.setFromEuler(e);
+          pos.set(b.x, b.y - 0.10, b.z);
+          scl.setScalar(b.s);
+          stems.setMatrixAt(i, new THREE.Matrix4().compose(pos, q, scl));
+        });
+        stems.instanceMatrix.needsUpdate = true;
+        stems.computeBoundingSphere();
+        this.stemTiles.push(stems);
+        this.group.add(stems);
+      }
+      this.stemFar = stemFar;
     }
     if (totalCards === 0) return;
 
-    const cardGeo = new THREE.PlaneGeometry(1, 1);
+    // Read per build, never at module scope (preset capture gotcha).
+    const lodStart = quality.treeDetailRadius;
+    const lodKeep = treeLodKeep();
+    const lod = foliageLodUniforms(
+      lodStart, lodStart * TREE_LOD_BAND, lodKeep,
+      // Survivors grow to hold the crown's leaf area: (keep + soft/2)^-0.5.
+      lodKeep >= 1 ? 1 : Math.pow(lodKeep + TREE_LOD_SOFT * 0.5, -0.5)
+    );
+    this.lod = lod;
     const foliageOpts = {
       ...this.light,
       atlas: leafAtlas,
       tiles: LEAF_TILES,
       windAmp: 0.55,
       aerial: new THREE.Vector2(140, 620),
+      lod,
     };
     const cardMat = foliageCardMaterial(foliageOpts);
     this.materials.push(cardMat);
-    const cards = new THREE.InstancedMesh(cardGeo, cardMat, totalCards);
-    cards.castShadow = true;
-    cards.receiveShadow = true;
-    cards.customDepthMaterial = foliageDepthMaterial(foliageOpts, cardMat.uniforms.uTime);
-    const aRand = new Float32Array(totalCards);
-    const aTile = new Float32Array(totalCards);
-    const aCore = new Float32Array(totalCards * 4);
+    const depthMat = foliageDepthMaterial(foliageOpts, cardMat.uniforms.uTime);
+
+    // SPATIAL TILES (perf pass, 2026-10-13). Every leaf cluster in the world
+    // used to ride ONE instanced draw whose bounding sphere was the whole
+    // island, so neither the camera nor the sun's shadow camera could cull a
+    // single card: all ~133k cards were vertex-shaded twice a frame, and the
+    // shadow pass alone (a ~70 m fit box at eye level) paid ~6 ms on the
+    // target GPU for crowns hundreds of metres outside it. Binning the crowns
+    // by root position into WOODY_TILE squares gives each tile its own
+    // bounding sphere, so three's per-object frustum test now culls in both
+    // passes. Same cards, same matrices, same material: the frame is unchanged.
+    // Near-empty tiles are folded into a neighbour (binByTile), because every
+    // tile mesh is a draw call in each pass that sees it.
+    const tileGeo = new THREE.PlaneGeometry(1, 1);
     const cardPos = new THREE.Vector3();
-    let ci = 0;
-    for (const cr of crowns) {
-      for (const c of cr.cards) {
-        cardPos.set(c.x, c.y, c.z).applyMatrix4(cr.root);
-        this.dummy.position.copy(cardPos);
+    for (const list of binByTile(crowns, WOODY_TILE, (c) => c.cx, (c) => c.cz)) {
+      let n = 0;
+      for (const cr of list) n += cr.cards.length;
+      if (n === 0) continue;
+      const geo = new THREE.BufferGeometry();
+      geo.setIndex(tileGeo.index);
+      geo.setAttribute('position', tileGeo.getAttribute('position'));
+      geo.setAttribute('normal', tileGeo.getAttribute('normal'));
+      geo.setAttribute('uv', tileGeo.getAttribute('uv'));
+      geo.boundingSphere = tileGeo.boundingSphere ?? (tileGeo.computeBoundingSphere(), tileGeo.boundingSphere);
+      const cards = new THREE.InstancedMesh(geo, cardMat, n);
+      cards.userData.strays = STRAY_BINS.has(list);
+      cards.castShadow = true;
+      cards.receiveShadow = true;
+      cards.customDepthMaterial = depthMat;
+      const aRand = new Float32Array(n);
+      const aTile = new Float32Array(n);
+      const aCore = new Float32Array(n * 4);
+      // Instances are ordered by LOD key so the cards a distant tile no longer
+      // draws are one contiguous TAIL: past the LOD band the tile's draw count
+      // drops to the survivors and the culled cards cost no vertex work at all.
+      const order: { cr: Crown; c: FoliageCard; key: number; x: number; y: number; z: number }[] = [];
+      for (const cr of list) {
+        for (const c of cr.cards) {
+          cardPos.set(c.x, c.y, c.z).applyMatrix4(cr.root);
+          // Independent of c.rand (which drives the value jitter), so the
+          // surviving population keeps the crown's mean colour.
+          const key = hash2(
+            Math.floor(cardPos.x * 37.0) ^ Math.floor(cardPos.y * 53.0) * 7,
+            Math.floor(cardPos.z * 41.0), 911
+          );
+          order.push({ cr, c, key, x: cardPos.x, y: cardPos.y, z: cardPos.z });
+        }
+      }
+      order.sort((a, b) => a.key - b.key);
+      let keepN = n;
+      let ci = 0;
+      for (const o of order) {
+        const { cr, c } = o;
+        if (keepN === n && o.key >= lodKeep + TREE_LOD_SOFT) keepN = ci;
+        this.dummy.position.set(o.x, o.y, o.z);
         this.dummy.rotation.set(c.tilt, cr.yaw + c.yaw, 0, 'YXZ');
         this.dummy.scale.set(c.w * cr.scale, c.h * cr.scale, 1);
         this.dummy.updateMatrix();
         cards.setMatrixAt(ci, this.dummy.matrix);
         aRand[ci] = c.rand;
-        aTile[ci] = c.tile;
+        aTile[ci] = c.tile + o.key * 0.98;
         aCore[ci * 4] = cr.cx;
         aCore[ci * 4 + 1] = cr.cy;
         aCore[ci * 4 + 2] = cr.cz;
         aCore[ci * 4 + 3] = cr.cr;
         ci++;
       }
+      geo.setAttribute('aRand', new THREE.InstancedBufferAttribute(aRand, 1));
+      geo.setAttribute('aTile', new THREE.InstancedBufferAttribute(aTile, 1));
+      geo.setAttribute('aCore', new THREE.InstancedBufferAttribute(aCore, 4));
+      cards.instanceMatrix.needsUpdate = true;
+      cards.computeBoundingSphere();
+      // Canopy sway moves a card up to ~0.3 m off its rest matrix; pad the
+      // sphere so a swaying edge cluster is never culled while on screen.
+      cards.boundingSphere!.radius += WOODY_SWAY_PAD;
+      cards.name = 'veg-cards';
+      this.cardTiles.push({ mesh: cards, n, keepN });
+      this.group.add(cards);
     }
-    cardGeo.setAttribute('aRand', new THREE.InstancedBufferAttribute(aRand, 1));
-    cardGeo.setAttribute('aTile', new THREE.InstancedBufferAttribute(aTile, 1));
-    cardGeo.setAttribute('aCore', new THREE.InstancedBufferAttribute(aCore, 4));
-    cards.instanceMatrix.needsUpdate = true;
-    cards.computeBoundingSphere();
-    this.group.add(cards);
   }
 
   update(dt: number): void {
+    // Captures step the wind on the frame counter, as sky and water do, so two
+    // captures of one pose are byte-identical; play keeps real-time wind.
+    this.time = this.frameClock ? ++this.frame / 60 : this.time + dt;
     for (const m of this.materials) {
       const u = m.uniforms.uTime;
-      if (u) u.value += dt;
+      if (u) u.value = this.time;
     }
     this.refreshNear();
     this.refreshCards();
+    this.updateCrownLod();
+  }
+
+  /**
+   * Feeds the main camera to the crown LOD (the shadow pass must thin by the
+   * PLAYER's distance, not the light's) and trims each tile wholly past the
+   * LOD band to its surviving cards. A trimmed card is already zero-sized in
+   * the shader there, so the trim is invisible.
+   */
+  private updateCrownLod(): void {
+    const eye = this.camera.position;
+    this.eyeU.value.copy(eye);
+    const lod = this.lod;
+    if (!lod) return;
+    lod.uLodEye.value.copy(eye);
+    const end = lod.uLod.value.y;
+    // Profiler A/B switches (this.dbg), all false in normal running.
+    const dbg = this.dbg;
+    const active = lod.uLod.value.z < 1 && !dbg.noTrim;
+    const cardsOn = active && !dbg.noTrimCards;
+    for (const t of this.cardTiles) {
+      const bs = t.mesh.boundingSphere!;
+      const d = Math.hypot(bs.center.x - eye.x, bs.center.z - eye.z) - bs.radius;
+      t.mesh.count = cardsOn && d > end ? t.keepN : t.n;
+    }
+    const trunksOn = active && !dbg.noTrimTrunks;
+    for (const t of this.trunkTiles) {
+      const bs = t.mesh.boundingSphere!;
+      const far = trunksOn && Math.hypot(bs.center.x - eye.x, bs.center.z - eye.z) - bs.radius > t.end;
+      t.mesh.geometry = far ? t.far : t.near;
+    }
+    if (this.stemFar < Infinity) {
+      const stemsOn = active && !dbg.noTrimStems;
+      for (const m of this.stemTiles) {
+        const bs = m.boundingSphere!;
+        const far = stemsOn && Math.hypot(bs.center.x - eye.x, bs.center.z - eye.z) - bs.radius > this.stemFar;
+        // Only ever undo a hide this method made, so anything else that hides
+        // a tile (the ablation tools) is left alone.
+        if (far && m.visible) { m.visible = false; m.userData.lodHidden = true; }
+        else if (!far && m.userData.lodHidden) { m.visible = true; m.userData.lodHidden = false; }
+      }
+    }
   }
 }
 
@@ -1320,11 +1869,33 @@ const SWARD_STRAW = new THREE.Color(0.204, 0.162, 0.100);
  * is exact and free. Unit space: 1.0 is the tree height, so 0.085 is ~85 cm on
  * a 10 m tree.
  */
-function groundTrunk(mat: THREE.MeshStandardMaterial): void {
+function groundTrunk(
+  mat: THREE.MeshStandardMaterial,
+  shrink?: THREE.IUniform<THREE.Vector2>,
+  branchFade?: THREE.IUniform<THREE.Vector2>
+): void {
+  // Optional distance shrink toward the instance root (bush stems below the
+  // ultra budget): x = start, y = gone. Measured from the instance origin.
+  let shrinkGlsl = shrink
+    ? `\n  { float sd = distance(cameraPosition.xz, (modelMatrix * instanceMatrix[3]).xz);
+    transformed *= 1.0 - smoothstep(uVegShrink.x, uVegShrink.y, sd); }`
+    : '';
+  // Optional branch collapse (tree skeletons below the ultra budget): every
+  // branch vertex slides onto its own limb axis (aAxis, the ring centre) over
+  // the band, so primaries and twigs thin to nothing instead of popping. The
+  // trunk's axis IS its position, so the trunk itself never moves.
+  if (branchFade) {
+    shrinkGlsl += `\n  { float bd = distance(cameraPosition.xz, (modelMatrix * instanceMatrix[3]).xz);
+    transformed = mix(transformed, aAxis, smoothstep(uVegBranch.x, uVegBranch.y, bd)); }`;
+  }
+  const decl = (branchFade ? '\nattribute vec3 aAxis;\nuniform vec2 uVegBranch;' : '')
+    + (shrink ? '\nuniform vec2 uVegShrink;' : '');
   mat.onBeforeCompile = (shader) => {
+    if (shrink) shader.uniforms.uVegShrink = shrink;
+    if (branchFade) shader.uniforms.uVegBranch = branchFade;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying float vTrunkY;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vTrunkY = position.y;');
+      .replace('#include <common>', '#include <common>\nvarying float vTrunkY;' + decl)
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vTrunkY = position.y;' + shrinkGlsl);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', '#include <common>\nvarying float vTrunkY;')
       .replace(
@@ -1332,7 +1903,105 @@ function groundTrunk(mat: THREE.MeshStandardMaterial): void {
         '#include <color_fragment>\n  diffuseColor.rgb *= mix(0.55, 1.0, smoothstep(-0.04, 0.085, vTrunkY));'
       );
   };
-  mat.customProgramCacheKey = () => 'vegTrunkGround1';
+  mat.customProgramCacheKey = () => 'vegTrunkGround2' + (shrink ? 's' : '') + (branchFade ? 'b' : '');
+}
+
+/**
+ * Groups placed items into square map tiles (row-major, deterministic order).
+ * A tile holding fewer than MIN_TILE_ITEMS is folded into the adjacent tile
+ * (8-neighbourhood) with the most items; the small tiles left with no large
+ * neighbour pool into ONE strays bin, returned last. Each bin becomes a draw
+ * call in both passes, so a mesh per near-empty tile costs more than the few
+ * instances it would ever cull.
+ */
+function binByTile<T>(
+  items: readonly T[], size: number, getX: (it: T) => number, getZ: (it: T) => number
+): T[][] {
+  const nT = Math.ceil(MAP_SIZE / size);
+  const bins = new Map<number, T[]>();
+  for (const it of items) {
+    const tx = clamp(Math.floor((getX(it) + MAP_SIZE / 2) / size), 0, nT - 1);
+    const tz = clamp(Math.floor((getZ(it) + MAP_SIZE / 2) / size), 0, nT - 1);
+    const key = tz * nT + tx;
+    let list = bins.get(key);
+    if (!list) { list = []; bins.set(key, list); }
+    list.push(it);
+  }
+  const keys = [...bins.keys()].sort((a, b) => a - b);
+  const big = new Set(keys.filter((k) => bins.get(k)!.length >= MIN_TILE_ITEMS));
+  const strays: T[] = [];
+  for (const k of keys) {
+    if (big.has(k)) continue;
+    const kx = k % nT, kz = Math.floor(k / nT);
+    let best = -1, bestN = 0;
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const x = kx + dx, z = kz + dz;
+        if (x < 0 || z < 0 || x >= nT || z >= nT) continue;
+        const nk = z * nT + x;
+        // Size as binned, before any fold, so the choice is order-independent.
+        const n = big.has(nk) ? bins.get(nk)!.length : 0;
+        if (n > bestN) { bestN = n; best = nk; }
+      }
+    }
+    if (best >= 0) bins.get(best)!.push(...bins.get(k)!);
+    else strays.push(...bins.get(k)!);
+  }
+  const out = keys.filter((k) => big.has(k)).map((k) => bins.get(k)!);
+  if (strays.length > 0) { STRAY_BINS.add(strays); out.push(strays); }
+  return out;
+}
+/** The pooled strays bins binByTile returns (tagged on their meshes for the profiler). */
+const STRAY_BINS = new WeakSet<object>();
+
+/**
+ * Depth-pass twin for the tree skeletons when the branch collapse is on: the
+ * same aAxis slide as groundTrunk, but measured from the MAIN camera (eye),
+ * since cameraPosition in the shadow pass is the light's.
+ */
+function trunkDepthMaterial(
+  branchFade: THREE.IUniform<THREE.Vector2>, eye: THREE.IUniform<THREE.Vector3>
+): THREE.MeshDepthMaterial {
+  const mat = new THREE.MeshDepthMaterial();
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uVegBranch = branchFade;
+    shader.uniforms.uVegEye = eye;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 aAxis;\nuniform vec2 uVegBranch;\nuniform vec3 uVegEye;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+  { float bd = distance(uVegEye.xz, (modelMatrix * instanceMatrix[3]).xz);
+    transformed = mix(transformed, aAxis, smoothstep(uVegBranch.x, uVegBranch.y, bd)); }`);
+  };
+  mat.customProgramCacheKey = () => 'vegTrunkDepthB';
+  return mat;
+}
+
+/**
+ * Re-upload only the instances a rebuild actually wrote. The attribute arrays
+ * are sized to the tier CAP, and a bare needsUpdate re-sent all of it every
+ * crossing (~3 MB for the two card tiers at ultra) whatever the live count.
+ */
+function uploadTier(t: CoverTier, fullUpload: boolean): void {
+  const n = t.n;
+  const attrs: THREE.BufferAttribute[] = [t.mesh.instanceMatrix, t.rand, t.dry, t.shade, t.dens, t.tint];
+  if (t.tile) attrs.push(t.tile);
+  // Profiler A/B only: the original full-array re-upload.
+  if (fullUpload) {
+    for (const a of attrs) { a.clearUpdateRanges(); a.needsUpdate = true; }
+    return;
+  }
+  if (n === 0) return; // count 0 draws nothing; stale data is never read
+  for (const a of attrs) {
+    a.clearUpdateRanges();
+    a.addUpdateRange(0, n * a.itemSize);
+    a.needsUpdate = true;
+  }
+}
+
+function acc(a: { ms: number; n: number; max: number }, ms: number): void {
+  a.ms += ms;
+  a.n++;
+  if (ms > a.max) a.max = ms;
 }
 
 function attach(geo: THREE.BufferGeometry, name: string, count: number, size: number): THREE.InstancedBufferAttribute {
@@ -1343,18 +2012,21 @@ function attach(geo: THREE.BufferGeometry, name: string, count: number, size: nu
 }
 
 /** Two hashed lattices at different scales — clusters and voids, not a wash. */
+function clumpLattice(px: number, pz: number, s: number): number {
+  const fx = px * s, fz = pz * s;
+  const ix = Math.floor(fx), iz = Math.floor(fz);
+  let tx = fx - ix, tz = fz - iz;
+  tx = tx * tx * (3 - 2 * tx);
+  tz = tz * tz * (3 - 2 * tz);
+  const a = hash2(ix, iz, 401), b = hash2(ix + 1, iz, 401);
+  const c = hash2(ix, iz + 1, 401), d = hash2(ix + 1, iz + 1, 401);
+  return (a + (b - a) * tx) * (1 - tz) + (c + (d - c) * tx) * tz;
+}
+
+// Hoisted lattice (no closure allocated per call: this runs ~80k times per
+// card rebuild).
 function clumpNoise(x: number, z: number): number {
-  const n = (px: number, pz: number, s: number): number => {
-    const fx = px * s, fz = pz * s;
-    const ix = Math.floor(fx), iz = Math.floor(fz);
-    let tx = fx - ix, tz = fz - iz;
-    tx = tx * tx * (3 - 2 * tx);
-    tz = tz * tz * (3 - 2 * tz);
-    const a = hash2(ix, iz, 401), b = hash2(ix + 1, iz, 401);
-    const c = hash2(ix, iz + 1, 401), d = hash2(ix + 1, iz + 1, 401);
-    return (a + (b - a) * tx) * (1 - tz) + (c + (d - c) * tx) * tz;
-  };
-  return n(x, z, 0.09) * 0.62 + n(x + 91.3, z - 17.7, 0.026) * 0.55;
+  return clumpLattice(x, z, 0.09) * 0.62 + clumpLattice(x + 91.3, z - 17.7, 0.026) * 0.55;
 }
 
 /**

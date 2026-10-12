@@ -12,6 +12,9 @@ draw calls at 1080p. three r185 / WebGL2 / TypeScript / Vite.**
 - `node tools/capture.mjs --poses <a,b,c> --out review/shots/<item>/cycle-<n>` — screenshots on the real GPU (headless, ANGLE D3D11)
 - `node tools/capture.mjs --bench --out review/bench/latest.json` — 30s benchmark (always headful; headless fps lies)
 - `node tools/gate.mjs` — full mechanical gate (typecheck + build + bench + budgets). `--skip-bench` for quick iteration.
+- `node tools/frame-profile.mjs --url <preview> --q medium --poses <a,b,c>` - parked-camera GPU/JS ms per scene layer (one boot, GPU timer queries). `capture.mjs --bench --uncapped --js-ms` measures the moving camera.
+- `node tools/gpu-lock.mjs -- <command>` - wrap EVERY GPU command (capture, bench, profile, playtest/combat/ai tests) when lanes run in parallel.
+- `node tools/gameplay-gate.mjs` - playtest + combat + AI suites against a fresh build.
 
 ## Architecture map
 
@@ -75,7 +78,21 @@ same time. Consequences for every executor:
 - **A gameplay test that asserts on side effects proves nothing about the mechanic.** The original playtest checked that firing consumed ammo and that a scripted `damageBot()` killed — both passed for six hours while no bullet ever damaged anyone. `tools/combat-test.mjs` fires real rounds and asserts health actually moves.
 - **Fire SHORT BURSTS when testing hits.** A continuous 2.5s burst walks the muzzle several degrees up the recoil pattern and every later round misses high — correct weapon behaviour, useless as a hit test.
 - **Late-session benchmarks on this laptop are not comparable.** The same build measured 13.3 and 6.6 fps ninety minutes apart under sustained load. Kill stray `vite preview`/Chrome processes and let it settle before trusting a number.
-- Profile, don't guess: `node tools/profile.mjs` ablates each system and prints ms/frame.
+- Profile, don't guess. **`tools/profile.mjs`'s woody/near/cards/carpet rows were never wired** (no file reads those `?off=` keys; only veg, shadow, post and ao exist), so every profile.json before 2026-10-13 is five baseline runs. Use `node tools/frame-profile.mjs` (one boot, camera parked, GPU ms from EXT_disjoint_timer_query_webgl2, hides each scene layer or child in-page).
+
+## Gotchas earned in the overnight pass (2026-10-13)
+
+- **The August "6.6 fps" was mostly CPU on a moving camera, not GPU.** Parked, the medium frame was 42-49 ms of GPU and 2-3 ms of JS; moving, vegetation re-scattered its rings on the main thread (uncached analytic heights, full instance re-uploads). Measure both: `frame-profile.mjs` parked, `capture.mjs --bench` moving.
+- **An ablation that bypasses the EffectComposer must clear.** The composer sets `renderer.autoClear = false`; a direct render without a clear reuses last frame's depth and early-z rejects the scene, so the "post costs 6-9 ms" reading was an artefact.
+- **Island-wide merged or instanced meshes are never frustum-culled** (bounding spheres the size of the island), in the main AND the shadow pass. Spatial tiles (vegetation woody layer) cut its shadow share from ~7 ms to 0.2-2.5 ms.
+- **Draw the terrain LAST among opaques** (renderOrder 900, sky 1000): early-z then rejects ground pixels under grass, props and buildings. The sky is shaded once into a cached cube at medium/low.
+- **The vsync-off (`--uncapped`) bench is not the play experience on this driver:** with no frame pacing the GL queue fills and blocking calls show up as 200-1000 ms "JS" stalls. The gate's capped bench is the number.
+- **The bench flies 10-17x player speed**, so every 6 m / 24 m vegetation cell crossing happens several times per second. The remaining 1% low (12.5 fps vs 24) is one card re-scatter (up to 55 ms) on top of a 22 ms frame.
+- **Parallel lanes share ONE GPU:** wrap every capture, bench, profile and test in `node tools/gpu-lock.mjs -- <cmd>` (FIFO). Two lanes rendering at once corrupt each other's GPU timings. The lock runs commands under cmd.exe: no `VAR=x cmd` prefixes.
+- **Unattended agents must never `rm` with globs** (`rm -f dir/*`): it raises a permission prompt and the agent waits forever with nobody awake. Overwrite in place.
+- **Never `SendMessage` a running workflow agent:** it resumes a second copy of the agent from its transcript, and the two then edit the same files.
+- **`terrainSurfaceY` is exact only inside `quality.terrainLod`** (300 m at medium, 220 m at low). Past it the terrain draws a 2x-coarser triangulation, so anything grounded far away at medium/low can float or sink by the coarse/fine difference.
+- **rotate90 must match three's rotateY: (x,z) -> (z,-x) per quarter.** The old (-z,x) point-mirrored colliders and loot on every odd-rotation building (doors blocked, back walls passable).
 
 ## Review loop (visual items)
 

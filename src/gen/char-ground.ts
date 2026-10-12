@@ -100,7 +100,10 @@ export function makeContactShadow(): THREE.Mesh {
   m.name = CONTACT_NAME;
   m.castShadow = false;
   m.receiveShadow = false;
-  m.frustumCulled = false;
+  // Culled like any other mesh (overnight c1): the plane's bounding sphere is
+  // valid and the stance scale lives in matrixWorld, so a bot behind the
+  // camera or 500m away no longer costs a sorted transparent draw every frame.
+  m.frustumCulled = true;
   // After opaque terrain, before the transparent sort matters much: it is
   // flat on the ground and nothing else lives at that depth.
   m.renderOrder = 1;

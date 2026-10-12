@@ -210,6 +210,11 @@ export class TextureFactory {
   private quad: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   private baked = new Map<string, PbrMaps>();
 
+  /** The renderer the factory bakes with (world/terrain.ts bakes its macro map on it). */
+  get webglRenderer(): THREE.WebGLRenderer {
+    return this.renderer;
+  }
+
   constructor(renderer: THREE.WebGLRenderer) {
     this.renderer = renderer;
     this.scene = new THREE.Scene();

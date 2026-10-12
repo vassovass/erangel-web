@@ -39,7 +39,7 @@ export interface FoliageCard {
 // Tapered limb builder
 // ---------------------------------------------------------------------------
 
-interface Build { pos: number[]; nrm: number[]; uv: number[]; idx: number[] }
+interface Build { pos: number[]; nrm: number[]; uv: number[]; idx: number[]; axis?: number[] }
 
 const TMP_A = new THREE.Vector3();
 const TMP_B = new THREE.Vector3();
@@ -84,6 +84,7 @@ function limb(
       b.pos.push(cx + nx * r, cy + ny * r, cz + nz * r);
       b.nrm.push(nx, ny, nz);
       b.uv.push(i / radial, t * vSpan);
+      b.axis?.push(cx, cy, cz);
     }
   }
   const stride = radial + 1;
@@ -124,6 +125,8 @@ export interface TreeSkeleton {
   tips: BranchTip[];
   /** Crown centre height and radii in unit space. */
   cy: number; rx: number; ry: number;
+  /** Index count of the trunk alone (the prefix before any branch). */
+  trunkIndexCount: number;
 }
 
 interface TrunkSpec {
@@ -179,7 +182,7 @@ export function treeSkeleton(species: TreeSpecies, seed: number): TreeSkeleton {
 
   const s = TRUNKS[species];
   const r = stream(seed + 313);
-  const b: Build = { pos: [], nrm: [], uv: [], idx: [] };
+  const b: Build = { pos: [], nrm: [], uv: [], idx: [], axis: [] };
   const tips: BranchTip[] = [];
 
   // --- level 0: trunk. Extra rings crowded at the base carry the root flare,
@@ -195,6 +198,13 @@ export function treeSkeleton(species: TreeSpecies, seed: number): TreeSkeleton {
     new THREE.Vector3((r() - 0.5) * 0.03, 0, (r() - 0.5) * 0.03),
     s.h + 0.04, flareT, trunkR, s.radial, 1.0
   );
+  // The trunk is the first limb, so its triangles are one index prefix: a far
+  // LOD draws [0, trunkIndexCount) and skips every branch (perf pass).
+  const trunkIndexCount = b.idx.length;
+  // Trunk vertices get their OWN position as axis, so an axis-collapse in the
+  // shader leaves the trunk untouched and only thins the branches.
+  const trunkVerts = b.pos.length;
+  for (let i = 0; i < trunkVerts; i++) b.axis![i] = b.pos[i];
 
   // --- level 1: primaries. Pitched 35-55 deg off vertical, tapered, drooping.
   const primaryTips: { p: THREE.Vector3; d: THREE.Vector3; r: number; len: number }[] = [];
@@ -260,10 +270,12 @@ export function treeSkeleton(species: TreeSpecies, seed: number): TreeSkeleton {
   geo.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(b.nrm, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(b.uv, 2));
+  geo.setAttribute('aAxis', new THREE.Float32BufferAttribute(b.axis!, 3));
   geo.setIndex(b.idx);
   geo.computeBoundingSphere();
+  geo.userData.trunkIndexCount = trunkIndexCount;
 
-  const skel: TreeSkeleton = { geo, tips, cy: s.cy, rx: s.rx, ry: s.ry };
+  const skel: TreeSkeleton = { geo, tips, cy: s.cy, rx: s.rx, ry: s.ry, trunkIndexCount };
   SKELETONS.set(key, skel);
   return skel;
 }

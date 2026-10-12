@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { PhysicsWorld, RayHit } from '../player/physics';
 import { ZONE_MULT, rangeFalloff, zoneForHit, type HitZone } from './wpn-damage';
+import { terrainSurfaceY, TERRAIN_STEP, HALF } from '../gen/terraingen';
 
 // Projectile ballistics with gravity drop, simulated as segmented raycasts.
 // 715 m/s at the muzzle: 14 ms to 10 m, 140 ms to 100 m, 0.56 s to 400 m, over
@@ -55,6 +56,15 @@ function segmentPointDistSq(a: THREE.Vector3, b: THREE.Vector3, p: THREE.Vector3
 
 const GRAVITY = 9.81;
 const MAX_RANGE = 700;
+/**
+ * PhysicsWorld.raycastTerrain marches at 1.2 m and stops on t <= maxDist, so
+ * the last ~1.1 m of every 11.9 m segment was never tested and a round could
+ * tunnel into a crest there and start the next tick underground (review
+ * wpn-10). The march is asked to look one sample PAST the segment and any hit
+ * beyond the segment is discarded; nearest-hit ordering makes that safe, and
+ * the next tick finds the same surface from the near side.
+ */
+const MARCH_OVERRUN = 1.25;
 
 // Scratch for the per-tick march. Both are handed to onTrace, whose consumers
 // (fx.tracer, main.ts's distance test) read them synchronously and copy what
@@ -62,6 +72,8 @@ const MAX_RANGE = 700;
 // hit payload still clones, because those escape into the damage router.
 const _step = new THREE.Vector3();
 const _next = new THREE.Vector3();
+const _e1 = new THREE.Vector3();
+const _e2 = new THREE.Vector3();
 
 export class Ballistics {
   private bullets: Bullet[] = [];
@@ -91,6 +103,11 @@ export class Ballistics {
       travelled: 0,
       ownerCapsuleId,
       baseDamage,
+      // The listener's OWN rounds never whiz. Nothing sets listenerCapsuleId,
+      // so the owner check below cannot exclude them, and a round fired from
+      // the eye starts its first segment at distance 0 from the listener: the
+      // hostile-fire cue played on every one of the player's shots.
+      whizzed: !!this.listenerPos && origin.distanceToSquared(this.listenerPos) < 1,
     });
   }
 
@@ -100,7 +117,8 @@ export class Ballistics {
       b.vel.y -= GRAVITY * dt;
       const step = b.vel.length() * dt;
       _step.copy(b.vel).normalize();
-      const hit = this.world.raycast(b.pos, _step, step, b.ownerCapsuleId);
+      const found = this.world.raycast(b.pos, _step, step + MARCH_OVERRUN, b.ownerCapsuleId);
+      const hit = found && found.distance <= step ? found : null;
       if (hit) {
         this.resolveHit(b, hit, _step);
         this.bullets.splice(i, 1);
@@ -137,6 +155,7 @@ export class Ballistics {
    */
   private resolveHit(b: Bullet, hit: RayHit, dir: THREE.Vector3): void {
     if (hit.kind !== 'capsule') {
+      if (hit.kind === 'terrain') this.seatOnDrawnTerrain(hit);
       this.onImpact?.(hit, dir);
       return;
     }
@@ -155,5 +174,41 @@ export class Ballistics {
       zoneMult,
       baseDamage: b.baseDamage,
     });
+  }
+
+  /**
+   * Terrain impacts land on the analytic hf.height curve, but the mesh draws
+   * flat TERRAIN_STEP triangles that sit centimetres above it across hollows,
+   * so a bullet-hole decal seated 1.2 cm off the curve was buried (review
+   * wpn-9; CLAUDE.md: ground-lying things use terrainSurfaceY). Re-seat the
+   * point on the drawn facet and take the FACET normal (same b-c anti-diagonal
+   * split as the mesh).
+   */
+  private seatOnDrawnTerrain(hit: RayHit): void {
+    const hf = this.world.hf;
+    const x = hit.point.x;
+    const z = hit.point.z;
+    hit.point.y = terrainSurfaceY(hf, x, z);
+    const S = TERRAIN_STEP;
+    const half = HALF;
+    const i = Math.floor((x + half) / S);
+    const j = Math.floor((z + half) / S);
+    const u = (x + half) / S - i;
+    const v = (z + half) / S - j;
+    const x0 = -half + i * S;
+    const z0 = -half + j * S;
+    const hb = hf.height(x0 + S, z0);
+    const hc = hf.height(x0, z0 + S);
+    if (u + v <= 1) {
+      const ha = hf.height(x0, z0);
+      _e1.set(0, hc - ha, S); // a -> c
+      _e2.set(S, hb - ha, 0); // a -> b
+    } else {
+      const hd = hf.height(x0 + S, z0 + S);
+      _e1.set(-S, hc - hd, 0); // d -> c
+      _e2.set(0, hb - hd, -S); // d -> b
+    }
+    hit.normal.crossVectors(_e1, _e2).normalize();
+    if (hit.normal.y < 0) hit.normal.negate();
   }
 }

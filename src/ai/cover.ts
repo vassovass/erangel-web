@@ -94,9 +94,10 @@ export function findCover(
 
       const x = self.pos.x + dx * r;
       const z = self.pos.z + dz * r;
-      if (!ctx.hf.walkable(x, z)) continue;
+      // Zone first: it is one hypot, walkable() is five height samples.
       const dZone = Math.hypot(x - ctx.zone.center.x, z - ctx.zone.center.z);
       if (dZone > ctx.zone.radius - 6) continue;
+      if (!ctx.hf.walkable(x, z)) continue;
 
       const y = ctx.hf.height(x, z);
       // Prefer: away from the threat, close enough to reach, slightly downhill

@@ -28,6 +28,12 @@ export class Locomotion {
   walkPhase = 0;
   /** 0..1 crouch blend. */
   crouch = 0;
+  /**
+   * The feet rest on the analytic heightfield (not a box top, not airborne)
+   * as of the last tick. Presentation-only: the rig's rendered-ground snap
+   * keys on it instead of sampling the heightfield every frame.
+   */
+  onTerrain = false;
 
   private prev = new THREE.Vector3();
   private stuckAccum = 0;
@@ -83,14 +89,21 @@ export class Locomotion {
     // machine. A bot standing still on the ground does not need any of that:
     // if it is already within a few centimetres of the terrain and not falling,
     // snapping y is the whole answer for one heightfield sample.
+    // Only a body whose LAST move ended on the terrain takes the shortcut. A
+    // bot on a building floor box sits 0-0.3 m above the analytic ground, and
+    // snapping it down buried its shins in the floor and dropped its eye and
+    // hitbox (sim-c2 audit); it goes through moveCapsule, whose roof pass
+    // keeps it on the floor top (indoors only, ~64 us per still tick).
     const g = world.hf.height(this.pos.x, this.pos.z);
-    if (this.vy === 0 && Math.abs(this.pos.y - g) < 0.3) {
+    if (this.onTerrain && this.vy === 0 && Math.abs(this.pos.y - g) < 0.3) {
       this.pos.y = g;
+      this.onTerrain = true;
       return;
     }
     const res = world.moveCapsule(this.pos, _step.set(0, 0, 0), this.vy, dt, this.radius);
     this.pos.copy(res.pos);
     this.vy = res.vy;
+    this.onTerrain = res.onTerrain;
   }
 
   /** Steer toward (tx, tz). Returns the remaining planar distance. */
@@ -112,6 +125,7 @@ export class Locomotion {
     if (res.blocked && this.detourTimer <= 0) this.detourTimer = 0.6;
     this.pos.copy(res.pos);
     this.vy = res.vy;
+    this.onTerrain = res.onTerrain;
     this.moved = true;
     this.speed01 = Math.min(speed / SPRINT, 1);
     this.walkPhase += dt * (5 + this.speed01 * 6);
@@ -125,6 +139,7 @@ export class Locomotion {
     const res = world.moveCapsule(this.pos, _right, this.vy, dt, this.radius);
     this.pos.copy(res.pos);
     this.vy = res.vy;
+    this.onTerrain = res.onTerrain;
     this.moved = true;
     this.speed01 = Math.min(speed / SPRINT, 1) * 0.7;
     this.walkPhase += dt * 7;

@@ -109,7 +109,8 @@ export function sweep(profile: Pt[], stations: Station[], opts: SweepOpts = {}):
 
   const ring = n + 1; // duplicate seam vertex so v does not wrap
   const wallVerts = m * ring;
-  const capVerts = (caps[0] ? n + 1 : 0) + (caps[1] ? n + 1 : 0);
+  // Each cap: centre + an inset ring (0.85 r, no wear) + the outer ring.
+  const capVerts = (caps[0] ? 2 * n + 1 : 0) + (caps[1] ? 2 * n + 1 : 0);
   const total = wallVerts + capVerts;
 
   const pos = new Float32Array(total * 3);
@@ -142,10 +143,14 @@ export function sweep(profile: Pt[], stations: Station[], opts: SweepOpts = {}):
       nor[vi * 3 + 2] = _n.z;
       uv[vi * 2] = uOff + stations[j].z * uPerM;
       uv[vi * 2 + 1] = vOff + per[k] * vPerM;
+      // Vertex-colour LAYOUT (see VM_COLOR in materials.ts): r = tint x edge
+      // wear, g = cavity AO (1 until vm-ao bakes it), b = plain tint. Wear and
+      // AO used to share all three channels, so a vertex darkened >17% by AO
+      // lost its whole wear term and AO could only ever touch the diffuse.
       const w = tint * (1 + wearAmt * turn[i]);
       col[vi * 3] = w;
-      col[vi * 3 + 1] = w;
-      col[vi * 3 + 2] = w;
+      col[vi * 3 + 1] = 1;
+      col[vi * 3 + 2] = tint;
     }
   }
 
@@ -164,11 +169,15 @@ export function sweep(profile: Pt[], stations: Station[], opts: SweepOpts = {}):
   }
 
   let base = wallVerts;
-  // Caps are mapped as a polar fan CONTINUOUS with the wall: v carries the same
-  // perimeter coordinate as the adjoining ring, u fans out by radius. Mapping
-  // them planar in local space instead (the obvious choice) collapses every cap
-  // in the gun onto the same few texels, and one worn patch there turns every
-  // flat face into a chrome disc.
+  // Caps are mapped PLANAR in the cap's own plane (review 1). The old polar
+  // fan (u by radius, v by perimeter) smeared the bake into rings and fan
+  // streaks and gave the normal map a sheared tangent frame, so every end cap
+  // on the gun rendered as a pale streaked disc. The per-part uOff/vOff still
+  // keeps caps from sharing one corner of the texture. Caps under 12 mm get a
+  // CONSTANT uv: zero uv derivatives make perturbNormal2Arb return the flat
+  // geometric normal, so rivet heads and sight walls carry no streaks at all.
+  // Wear is a rim band: the outer ring keeps wearAmt * 0.8, an inset ring at
+  // 0.85 r carries none, so a cap no longer reads as polished all over.
   const addCap = (j: number, front: boolean) => {
     // Cap plane normal straight off the ring (survives shear).
     at(j, 0, _a);
@@ -177,9 +186,7 @@ export function sweep(profile: Pt[], stations: Station[], opts: SweepOpts = {}):
     _n.crossVectors(_b.sub(_a), _c.sub(_a)).normalize();
     // Orient away from the body. The neighbouring station always lies INTO the
     // solid (j+1 for the start cap, j-1 for the end cap), so the outward normal
-    // is simply the one pointing against it — getting this sign wrong on the
-    // end caps only shows up as flat, wrongly-lit rear faces, since the walls
-    // and start caps still look correct.
+    // is simply the one pointing against it.
     at(j, 0, _a);
     at(front ? j + 1 : j - 1, 0, _b);
     _d.subVectors(_b, _a);
@@ -195,40 +202,91 @@ export function sweep(profile: Pt[], stations: Station[], opts: SweepOpts = {}):
       cy += _a.y;
       cz += _a.z;
     }
+    cx /= n;
+    cy /= n;
+    cz /= n;
+    // Planar basis in the cap plane.
+    if (Math.abs(_n.y) < 0.9) _tu.set(0, 1, 0);
+    else _tu.set(1, 0, 0);
+    _tu.crossVectors(_n, _tu).normalize();
+    _tz.crossVectors(_n, _tu);
+    let rMax = 0;
+    for (let i = 0; i < n; i++) {
+      at(j, i, _a);
+      rMax = Math.max(rMax, Math.hypot(_a.x - cx, _a.y - cy, _a.z - cz));
+    }
+    const constUv = rMax < 0.012;
+    const u0 = uOff + stations[j].z * uPerM;
+    const v0 = vOff;
+    const setUv = (vi: number, x: number, y: number, z: number) => {
+      if (constUv) {
+        uv[vi * 2] = u0;
+        uv[vi * 2 + 1] = v0;
+        return;
+      }
+      const dx = x - cx;
+      const dy = y - cy;
+      const dz = z - cz;
+      uv[vi * 2] = u0 + (dx * _tu.x + dy * _tu.y + dz * _tu.z) * vPerM;
+      uv[vi * 2 + 1] = v0 + (dx * _tz.x + dy * _tz.y + dz * _tz.z) * vPerM;
+    };
     const ci = base;
-    pos[ci * 3] = cx / n;
-    pos[ci * 3 + 1] = cy / n;
-    pos[ci * 3 + 2] = cz / n;
+    pos[ci * 3] = cx;
+    pos[ci * 3 + 1] = cy;
+    pos[ci * 3 + 2] = cz;
     nor[ci * 3] = _n.x;
     nor[ci * 3 + 1] = _n.y;
     nor[ci * 3 + 2] = _n.z;
-    uv[ci * 2] = uOff + stations[j].z * uPerM;
-    uv[ci * 2 + 1] = vOff + per[n] * 0.5 * vPerM;
-    col[ci * 3] = col[ci * 3 + 1] = col[ci * 3 + 2] = tint;
+    setUv(ci, cx, cy, cz);
+    // AO channel is 1 (vm-ao bakes it later); it used to be written as tint.
+    col[ci * 3] = tint;
+    col[ci * 3 + 1] = 1;
+    col[ci * 3 + 2] = tint;
     for (let i = 0; i < n; i++) {
-      const vi = base + 1 + i;
       at(j, i, _a);
+      // inset ring
+      const ii = base + 1 + i;
+      const x = cx + (_a.x - cx) * 0.85;
+      const y = cy + (_a.y - cy) * 0.85;
+      const z = cz + (_a.z - cz) * 0.85;
+      pos[ii * 3] = x;
+      pos[ii * 3 + 1] = y;
+      pos[ii * 3 + 2] = z;
+      nor[ii * 3] = _n.x;
+      nor[ii * 3 + 1] = _n.y;
+      nor[ii * 3 + 2] = _n.z;
+      setUv(ii, x, y, z);
+      col[ii * 3] = tint;
+      col[ii * 3 + 1] = 1;
+      col[ii * 3 + 2] = tint;
+      // outer ring
+      const vi = base + 1 + n + i;
       pos[vi * 3] = _a.x;
       pos[vi * 3 + 1] = _a.y;
       pos[vi * 3 + 2] = _a.z;
       nor[vi * 3] = _n.x;
       nor[vi * 3 + 1] = _n.y;
       nor[vi * 3 + 2] = _n.z;
-      uv[vi * 2] = uOff + stations[j].z * uPerM + Math.hypot(_a.x - cx / n, _a.y - cy / n) * vPerM;
-      uv[vi * 2 + 1] = vOff + per[i] * vPerM;
-      const w = tint * (1 + wearAmt * 0.8);
-      col[vi * 3] = w;
-      col[vi * 3 + 1] = w;
-      col[vi * 3 + 2] = w;
+      setUv(vi, _a.x, _a.y, _a.z);
+      col[vi * 3] = tint * (1 + wearAmt * 0.8);
+      col[vi * 3 + 1] = 1;
+      col[vi * 3 + 2] = tint;
     }
+    const flipWind = front !== flip;
     for (let i = 0; i < n; i++) {
       const a = base + 1 + i;
       const b = base + 1 + ((i + 1) % n);
-      const flipWind = front !== flip;
-      if (flipWind) idx.push(ci, b, a);
-      else idx.push(ci, a, b);
+      const oa = a + n;
+      const ob = b + n;
+      if (flipWind) {
+        idx.push(ci, b, a);
+        idx.push(a, b, ob, a, ob, oa);
+      } else {
+        idx.push(ci, a, b);
+        idx.push(a, ob, b, a, oa, ob);
+      }
     }
-    base += n + 1;
+    base += 2 * n + 1;
   };
   if (caps[0]) addCap(0, true);
   if (caps[1]) addCap(m - 1, false);
@@ -243,6 +301,30 @@ export function sweep(profile: Pt[], stations: Station[], opts: SweepOpts = {}):
 }
 
 // ---------------------------------------------------------------- profiles
+
+/**
+ * Inserts collinear points along any profile edge longer than `maxEdge`, so a
+ * long flat side carries interior vertices. Per-vertex terms (cavity AO, edge
+ * wear) otherwise interpolate across a whole 29 mm flat from its two corner
+ * arcs, smearing a contact band under a finger over the entire face (review
+ * wpn-11). Collinear points get the flat's normal and zero turn (no wear).
+ */
+export function densify(profile: Pt[], maxEdge: number): Pt[] {
+  const out: Pt[] = [];
+  const n = profile.length;
+  for (let i = 0; i < n; i++) {
+    const a = profile[i];
+    const b = profile[(i + 1) % n];
+    out.push(a);
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const k = Math.floor(len / maxEdge);
+    for (let j = 1; j <= k; j++) {
+      const t = j / (k + 1);
+      out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    }
+  }
+  return out;
+}
 
 /** CCW rounded rectangle centred on the origin. */
 export function roundedRect(w: number, h: number, r: number, seg = 3): Pt[] {
@@ -316,17 +398,22 @@ export function adopt(geo: THREE.BufferGeometry, tint = 1, uvScale = 1): THREE.B
     for (let i = 0; i < count; i++) uv.setXY(i, uv.getX(i) * uvScale, uv.getY(i) * uvScale);
   }
   const col = new Float32Array(count * 3);
-  col.fill(tint);
+  for (let i = 0; i < count; i++) {
+    col[i * 3] = tint;
+    col[i * 3 + 1] = 1;
+    col[i * 3 + 2] = tint;
+  }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   geo.deleteAttribute('tangent');
   return geo;
 }
 
-/** Multiplies existing vertex colours (blackened sights, bore shadow). */
+/** Multiplies the TINT channels (r = tint x wear, b = tint) of existing vertex
+ *  colours (blackened sights, bore shadow). g is the AO channel and is left alone. */
 export function tintGeo(geo: THREE.BufferGeometry, mul: number): THREE.BufferGeometry {
   const col = geo.getAttribute('color') as THREE.BufferAttribute;
   for (let i = 0; i < col.count; i++) {
-    col.setXYZ(i, col.getX(i) * mul, col.getY(i) * mul, col.getZ(i) * mul);
+    col.setXYZ(i, col.getX(i) * mul, col.getY(i), col.getZ(i) * mul);
   }
   return geo;
 }

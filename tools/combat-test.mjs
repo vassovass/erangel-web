@@ -83,6 +83,21 @@ try {
   check('A BOT LOST HEALTH', after.minBotHp < 100,
         `lowest bot hp ${after.minBotHp}, alive ${after.botsAlive}/15`);
 
+  // --- 1b. the player's hit volume (xint c2, review-1 blocker) ---------------
+  // Bot-style chest shots (+/-8 cm cone, 0-45 degrees above) at a standing and
+  // a CROUCHED player: a crouched capsule used to have a 6 cm hole between
+  // body band and head sphere exactly where bots aimed (39% head, 41% clean
+  // pass-through), and steep shots went through the chest of anyone.
+  const hv = await page.evaluate(() => window.__AI_TEST__?.playerHitProbe?.() ?? null);
+  if (!hv) check('player hit volume probe available', false, '__AI_TEST__.playerHitProbe missing');
+  else {
+    for (const st of ['standing', 'crouched']) {
+      const r = hv[st];
+      check(`player ${st}: chest shots hit, few headshots`, r.miss / r.n < 0.05 && r.head / r.n < 0.15,
+            `body ${r.body}, head ${r.head}, pass-through ${r.miss} of ${r.n}`);
+    }
+  }
+
   // --- 2. bots shoot the player ---------------------------------------------
   // Stand still, in the open, close. Bots now have a reaction delay and a real
   // aim cone, so this needs a genuine engagement window, not a glance.
@@ -93,12 +108,38 @@ try {
   check('PLAYER TAKES RETURN FIRE', p1.damageTaken > 0,
         `cumulative damage taken ${p1.damageTaken.toFixed(1)}`);
 
-  // --- 3. loot ---------------------------------------------------------------
+  // --- 3. bot hit volumes (xint) ---------------------------------------------
+  // The drawn head scores head at centre and crown, the neck scores body, and
+  // rays 0.25 m beside the jaw are air (review-1: the old band ran a 0.72 m
+  // wide cylinder up to the jaw and scored those as chest hits). Only bots
+  // the camera sees unoccluded at every probe point count.
+  // Runs BEFORE the solidity probe, which parks the player 0.38 m from a
+  // building wall: from there every staged bot was occluded, "checked 0"
+  // scored as a pass, and a head/neck/jaw regression would have shipped green.
+  // Re-stage once in the open (both stances probe from the same spot) and wait
+  // for rendered frames: headProbe reads the CAMERA, which the controller only
+  // syncs to the player in update(). A probe needs at least 3 bots checked.
+  const st = await page.evaluate(() => window.__TEST__.encounter(14));
+  check('head probe staged in the open', st === true);
+  await new Promise((r) => setTimeout(r, 400));
+  await page.evaluate(() => new Promise((r) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+  for (const crouch of [false, true]) {
+    const hp = await page.evaluate((c) => window.__AI_TEST__?.headProbe?.(8, c) ?? null, crouch);
+    if (!hp) { check('bot hit volume probe available', false, '__AI_TEST__.headProbe missing'); break; }
+    const ok = hp.checked >= 3 &&
+      hp.headOk === hp.checked && hp.crownOk === hp.checked && hp.neckOk === hp.checked && hp.jawClear === hp.checked;
+    const detail = `staged ${hp.staged}, checked ${hp.checked}: head ${hp.headOk}, crown ${hp.crownOk}, neck=body ${hp.neckOk}, jaw clear ${hp.jawClear}`;
+    check(`bot hit volumes (${crouch ? 'crouched' : 'standing'})`, ok,
+          ok ? detail : `${detail}${hp.checked < 3 ? ' (need >= 3 checked)' : ''}; skipped: ${hp.skipped?.join('; ') || 'none'}`);
+  }
+
+  // --- 4. loot ---------------------------------------------------------------
   const loot = await page.evaluate(() => window.__TEST__.lootProbe());
   check('loot is reachable and pickable', loot.picked === true,
         `nearest ${loot.type ?? 'none'} at ${loot.dist?.toFixed?.(2) ?? '?'}m, reserve ${loot.before} -> ${loot.after}`);
 
-  // --- 4. solidity -----------------------------------------------------------
+  // --- 5. solidity (last: it leaves the player against a wall) --------------
   const solid = await page.evaluate(() => window.__TEST__.solidProbe());
   check('buildings block movement', solid.blocked === true,
         `walked ${solid.penetration.toFixed(2)}m into a wall`);

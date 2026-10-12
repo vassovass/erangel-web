@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import { hash2 } from './noise';
-import type { Heightfield } from './terraingen';
+import { terrainSurfaceY, type Heightfield } from './terraingen';
 import {
   BRICK_TILE, ROOF_TILE, STRAW_TILE, WOOD_TILE, PLASTER_TILE,
-  addCollider, box, emptyBag, heightSegments, mapBoxUVs, offsetUVs,
+  addCollider, box, emptyBag, heightSegments, mapBoxUVs, mapTimberUVs, offsetUVs,
   type Collider, type GeoBag, type PieceCat,
 } from './buildinggen';
 import type { ShadowCaster } from '../world/bld-shadow';
@@ -34,6 +34,21 @@ export interface PropSink extends GeoBag {
 
 export function emptyProps(): PropSink {
   return { ...emptyBag(), colliders: [], wires: [], shadows: [] };
+}
+
+/**
+ * Lowest RENDERED ground under a footprint: the centre plus `n` samples on a
+ * ring of radius `r`. Props that lie on the ground seat here (CLAUDE.md: the
+ * mesh draws flat triangles, so hf.height is not where the grass is), and sink
+ * a few centimetres so the downhill edge never shows daylight.
+ */
+function seatMin(hf: Heightfield, x: number, z: number, r: number, n = 6): number {
+  let m = terrainSurfaceY(hf, x, z);
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    m = Math.min(m, terrainSurfaceY(hf, x + Math.cos(a) * r, z + Math.sin(a) * r));
+  }
+  return m;
 }
 
 function scaleUVsXY(geo: THREE.BufferGeometry, su: number, sv: number): void {
@@ -83,24 +98,48 @@ function paintGeo(g: THREE.BufferGeometry, r: number, gg: number, b: number, bas
  * vertex means no ring is a true circle, so the silhouette is irregular the way
  * a real rick is.
  */
-function lathe(profile: [number, number][], segs: number, seed: number, tile: number, jitter: number): THREE.BufferGeometry {
-  const rings = profile.length;
+function lathe(
+  profile: [number, number][], segs: number, seed: number, tile: number, jitter: number, lump = 0
+): THREE.BufferGeometry {
+  // Subdivide the profile once (linear midpoints) so a low-frequency lump has
+  // rings to bend: 7 rings cannot carry a bulge between them.
+  const prof: [number, number][] = [];
+  for (let k = 0; k < profile.length; k++) {
+    prof.push(profile[k]);
+    if (k < profile.length - 1 && lump > 0) {
+      prof.push([(profile[k][0] + profile[k + 1][0]) / 2, (profile[k][1] + profile[k + 1][1]) / 2]);
+    }
+  }
+  const rings = prof.length;
   const verts: number[] = [];
   const uvs: number[] = [];
   const idx: number[] = [];
   // U comes off the WIDEST ring, not each ring's own circumference: derived
   // per-ring it collapses to nothing at the apex and smears the strand texture
-  // into a starburst over the whole cap.
+  // into a starburst over the whole cap. Rounded to a WHOLE number of tiles, or
+  // the wrap at the seam vertex lands mid-tile and draws a hard vertical cut.
   let rMax = 0;
-  for (const [, rad] of profile) rMax = Math.max(rMax, rad);
+  for (const [, rad] of prof) rMax = Math.max(rMax, rad);
+  const tilesAround = Math.max(1, Math.round((2 * Math.PI * rMax) / tile));
+  // Lumps: three low angular harmonics with seeded phases that drift with
+  // height, so the silhouette bulges and sags like a forked-up rick instead of
+  // a turned dome. Integer harmonics keep the seam closed.
+  const ph1 = hash2(seed, 301) * 6.283, ph2 = hash2(seed, 302) * 6.283, ph3 = hash2(seed, 303) * 6.283;
+  const yTop = prof[rings - 1][0] || 1;
   for (let ri = 0; ri < rings; ri++) {
-    const [y, rad] = profile[ri];
+    const [y, rad] = prof[ri];
+    // Lumps fade out at the apex (no wobble on a 4 cm tip) and at the buried foot.
+    const lw = lump * Math.min(1, Math.max(0, y + 0.1) * 3) * (1 - Math.pow(Math.max(0, y) / yTop, 3));
     for (let i = 0; i <= segs; i++) {
       const a = (i / segs) * Math.PI * 2;
       const j = 1 + (hash2(seed + ri * 37, i % segs) - 0.5) * jitter;
-      const rr = rad * j;
+      const t = y / yTop;
+      const bulge = Math.sin(2 * a + ph1 + t * 2.1) * 0.45
+        + Math.sin(3 * a + ph2 - t * 3.3) * 0.35
+        + Math.sin(5 * a + ph3 + t * 4.7) * 0.20;
+      const rr = rad * j * (1 + lw * bulge);
       verts.push(Math.cos(a) * rr, y, Math.sin(a) * rr);
-      uvs.push(((i / segs) * 2 * Math.PI * rMax) / tile, y / tile);
+      uvs.push((i / segs) * tilesAround, y / tile);
     }
   }
   const row = segs + 1;
@@ -113,17 +152,29 @@ function lathe(profile: [number, number][], segs: number, seed: number, tile: nu
       idx.push(a0, c0, b0, b0, c0, d0);
     }
   }
-  // Bottom fan so the base is closed on a slope.
-  const cen = verts.length / 3;
-  verts.push(0, profile[0][0], 0);
-  uvs.push(0, profile[0][0] / tile);
-  for (let i = 0; i < segs; i++) idx.push(cen, i + 1, i);
+  // No bottom fan. It was wound to face INTO the stack and shared ring-0
+  // vertices, so computeVertexNormals averaged its +Y face normal into the base
+  // ring and the bottom 0.3-0.6 m lit like a horizontal surface: the hard bright
+  // seam at the grass line. The profile now starts below ground instead.
 
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   g.setIndex(idx);
   g.computeVertexNormals();
+  // The seam column is duplicated (i = 0 and i = segs share a position), so each
+  // copy got a one-sided normal: average them or the seam shades as a crease.
+  const nor = g.getAttribute('normal') as THREE.BufferAttribute;
+  for (let ri = 0; ri < rings; ri++) {
+    const i0 = ri * row;
+    const i1 = ri * row + segs;
+    const nx = nor.getX(i0) + nor.getX(i1);
+    const ny = nor.getY(i0) + nor.getY(i1);
+    const nz = nor.getZ(i0) + nor.getZ(i1);
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nor.setXYZ(i0, nx / l, ny / l, nz / l);
+    nor.setXYZ(i1, nx / l, ny / l, nz / l);
+  }
   return g;
 }
 
@@ -181,7 +232,10 @@ export function fenceLine(
     const lean = (hash2(seed, i * 3 + 1) - 0.5) * (drunk ? 0.34 : 0.11);
     const yaw = (hash2(seed, i * 3 + 5) - 0.5) * 0.14;
     const h = postH * (0.88 + hash2(seed, i * 3 + 2) * 0.26);
-    const g = new THREE.BoxGeometry(0.14, h + 0.4, 0.14, 1, heightSegments(h + 0.4), 1);
+    // Two segments: the contact ramp is now measured from the rendered ground
+    // (world/buildings.ts tintProp), so 5-6 segments sampling a ramp that sat
+    // underground were a third of the wood batch for ~8 cm of visible darkening.
+    const g = new THREE.BoxGeometry(0.14, h + 0.4, 0.14, 1, 2, 1);
     mapBoxUVs(g, 0.14, h + 0.4, 0.14, TIMBER_TILE);
     offsetUVs(g, hash2(seed, i * 3 + 41), hash2(seed, i * 3 + 42));
     g.rotateZ(lean);
@@ -202,8 +256,9 @@ export function fenceLine(
     const bay = Math.hypot(px[i + 1] - px[i], pz[i + 1] - pz[i]) + 0.06;
     for (const [rh, sag] of [[0.92, 0.0], [0.5, 0.02]] as [number, number][]) {
       const g = new THREE.BoxGeometry(0.06, 0.12, bay);
-      mapBoxUVs(g, 0.06, 0.12, bay, TIMBER_TILE);
-      offsetUVs(g, hash2(seed, i * 7 + 61 + rh * 10), hash2(seed, i * 7 + 62));
+      // Boards run ALONG the rail and the 12 cm face sits inside one board, so
+      // no joint crosses it (mapBoxUVs put one across every ~0.23 m).
+      mapTimberUVs(g, 0.06, 0.12, bay, TIMBER_TILE, seed + i * 7 + 61 + rh * 10);
       g.rotateY(rot);
       g.translate(mx, my + rh - sag, mz);
       sink.wood.push(g);
@@ -233,13 +288,15 @@ export function fenceLine(
 /**
  * Low brick/stone yard wall around a rectangle, with a gate gap on one side.
  * Axis-aligned by construction, so the four runs are exact AABBs.
- * `gateSide`: 0 = +Z, 1 = -Z, 2 = +X, 3 = -X.
+ * `gateSide`: 0 = +Z, 1 = -Z, 2 = +X, 3 = -X, or a list of them (a front yard
+ * needs a gate to the street AND one to the house door).
  */
 export function yardWall(
   sink: PropSink, hf: Heightfield,
   cx: number, cz: number, halfW: number, halfD: number,
-  seed: number, gateSide = 0, height = 0.92
+  seed: number, gateSide: number | readonly number[] = 0, height = 0.92
 ): void {
+  const gates = typeof gateSide === 'number' ? [gateSide] : gateSide;
   const T = 0.34;
   const runs: [number, number, number, number, number][] = [
     // cx, cz, sx, sz, sideId
@@ -250,7 +307,7 @@ export function yardWall(
   ];
   for (const [rx, rz, sx, sz, side] of runs) {
     const pieces: [number, number, number, number][] = [];
-    if (side === gateSide) {
+    if (gates.includes(side)) {
       // Split for a 1.5 m gate, offset a little so it is not dead centre.
       const gap = 1.5;
       const off = (hash2(seed, side + 11) - 0.5) * (sx > sz ? sx : sz) * 0.3;
@@ -267,14 +324,26 @@ export function yardWall(
       pieces.push([rx, rz, sx, sz]);
     }
     for (const [wx, wz, wsx, wsz] of pieces) {
-      if (wsx < 0.4 || wsz < 0.4) continue;
-      const gy = hf.height(wx, wz);
+      // Guard the RUN length only: one axis of every piece is the wall
+      // thickness T = 0.34, so testing both axes against 0.4 skipped every yard
+      // wall in the village since the day this was written.
+      if (Math.max(wsx, wsz) < 0.4) continue;
+      // Seat on the mean rendered ground along the run, bury to the lowest.
+      const hx = wsx / 2, hz = wsz / 2;
+      const samples = [
+        terrainSurfaceY(hf, wx, wz),
+        terrainSurfaceY(hf, wx - hx, wz - hz),
+        terrainSurfaceY(hf, wx + hx, wz + hz),
+      ];
+      const gy = (samples[0] + samples[1] + samples[2]) / 3;
+      const gLo = Math.min(...samples);
       const h = height * (0.9 + hash2(seed, Math.round(wx + wz) & 1023) * 0.24);
       // Buried skirt so undulating ground never shows daylight under the wall.
-      sink.brick.push(box(wsx, h + 0.7, wsz, wx, gy + h / 2 - 0.35, wz, BRICK_TILE));
+      const bot = gLo - 0.35;
+      sink.brick.push(box(wsx, gy + h - bot, wsz, wx, (gy + h + bot) / 2, wz, BRICK_TILE));
       // Rendered coping course.
       sink.plaster.push(box(wsx + 0.1, 0.11, wsz + 0.1, wx, gy + h + 0.055, wz, PLASTER_TILE));
-      addCollider(sink, wx, gy + h / 2, wz, wsx, h, wsz);
+      addCollider(sink, wx, (gy + h + gLo) / 2, wz, wsx, gy + h - gLo, wsz);
       sink.shadows.push({ x: wx, z: wz, hx: wsx / 2, hz: wsz / 2, h: h + 0.1, k: 0.66 });
     }
   }
@@ -398,13 +467,14 @@ export function stringWires(sink: PropSink, a: PoleTop, b: PoleTop): void {
  * on the coping and the windlass hangs under the crossbar instead of floating.
  */
 export function villageWell(sink: PropSink, hf: Heightfield, x: number, z: number, seed: number): void {
-  const gy = hf.height(x, z);
+  const gy = seatMin(hf, x, z, 1.15, 8) - 0.04;
   const R = 1.04;
   const COURSES = 6;
-  const SEGS = 14;
+  // 26 segments: a ~0.25 m block, so each block's corner stands ~8 mm proud of
+  // the ring (14 left 2.6 cm, a voxel staircase in raking light).
+  const SEGS = 26;
   const courseH = 0.155;
   const ringH = COURSES * courseH;
-  const arc = (2 * Math.PI * R) / SEGS;
 
   // TEXEL DENSITY. Each block is one stone, so the brick tile has to be scaled
   // such that ONE brick cell fills one block: at BRICK_TILE * 9 = 16.2 m a
@@ -419,10 +489,24 @@ export function villageWell(sink: PropSink, hf: Heightfield, x: number, z: numbe
     const cy = gy + courseH * (c + 0.5);
     for (let i = 0; i < SEGS; i++) {
       const a = (i / SEGS) * Math.PI * 2 + half;
-      const proud = hash2(seed + c * 17, i) * 0.014;    // 0-14 mm per stone
-      const wide = 0.94 + hash2(seed + c * 23, i) * 0.12;
-      rotBox(sink, 'brick', (arc + 0.016) * wide, courseH - 0.014, 0.20 + proud,
-        x + Math.cos(a) * R, cy, z + Math.sin(a) * R, -a, WELL_TILE, seed + c * 31 + i);
+      const proud = hash2(seed + c * 17, i) * 0.004;    // 0-4 mm per stone
+      const wide = 1.0 + hash2(seed + c * 23, i) * 0.04;
+      // Local X is the TANGENT after rotateY(PI/2 - a) (rotateY(-a) pointed it
+      // radially, so every stone stood 0.26 m deep and 0.20 m wide with a radial
+      // slit through the wall between each pair). Sized to the chord at the
+      // OUTER face, so the outer surface closes; the overlap sits inside.
+      const sx = (2 * (R + 0.10) * Math.tan(Math.PI / SEGS) + 0.006) * wide;
+      const sy = courseH - 0.003;                       // the albedo carries the bed joint
+      const sz = 0.20 + proud;
+      const g = new THREE.BoxGeometry(sx, sy, sz);
+      mapBoxUVs(g, sx, sy, sz, WELL_TILE);
+      // U follows ARC LENGTH, so neighbouring stones sample adjacent bricks and
+      // the tone runs smoothly round the ring instead of a per-stone lottery.
+      // Local +X runs AGAINST increasing a, so the arc offset is negated.
+      offsetUVs(g, -(a * R) / WELL_TILE, c * 0.037);
+      g.rotateY(Math.PI / 2 - a);
+      g.translate(x + Math.cos(a) * R, cy, z + Math.sin(a) * R);
+      sink.brick.push(g);
     }
   }
   // Dark shaft inside the ring — a well without a black hole is a planter.
@@ -435,7 +519,12 @@ export function villageWell(sink: PropSink, hf: Heightfield, x: number, z: numbe
   const capY = gy + ringH + capT / 2;
   for (let i = 0; i < SEGS; i++) {
     const a = (i / SEGS) * Math.PI * 2;
-    rotBox(sink, 'brick', arc + 0.04, capT, 0.30, x + Math.cos(a) * R, capY, z + Math.sin(a) * R, -a, WELL_TILE, seed + 400 + i);
+    // Tangent-aligned (PI/2 - a) and sized to the outer chord. Neighbours
+    // overlap toward the inside, so alternate blocks sit 5 mm apart in height:
+    // overlapping tops are never coplanar and cannot z-fight.
+    const capW = 2 * (R + 0.15) * Math.tan(Math.PI / SEGS) + 0.004;
+    const step = (i % 2 === 0 ? 1 : -1) * 0.0025;
+    rotBox(sink, 'brick', capW, capT, 0.30, x + Math.cos(a) * R, capY + step, z + Math.sin(a) * R, Math.PI / 2 - a, WELL_TILE, seed + 400 + i);
   }
   const copingTop = gy + ringH + capT;
 
@@ -499,9 +588,12 @@ export function villageWell(sink: PropSink, hf: Heightfield, x: number, z: numbe
  * silhouette or a texture orientation.
  */
 export function haystack(sink: PropSink, hf: Heightfield, x: number, z: number, seed: number): void {
-  const gy = hf.height(x, z);
   const variant = Math.floor(hash2(seed, 7) * 3);
   const r = 1.2 + hash2(seed, 1) * 0.55;
+  // Seated on the LOWEST rendered ground under the rim (a single centre sample
+  // left 26 of 27 stacks floating up to 0.29 m on their downhill side), and the
+  // profile continues 0.3 m below that, so no slope can open a gap.
+  const gy = seatMin(hf, x, z, r * 0.95, 8) - 0.03;
   const lean = (hash2(seed, 4) - 0.5) * 0.09;
   const spin = hash2(seed, 5) * Math.PI * 2;
   // 9-12 radial segments on a 1.2-1.75 m solid is where the countable flat
@@ -542,28 +634,46 @@ export function haystack(sink: PropSink, hf: Heightfield, x: number, z: number, 
   const top = profile[profile.length - 1][0];
   sink.shadows.push({ x, z, hx: r * 0.98, hz: r * 0.98, h: top, round: true, k: 0.68 });
 
-  const body = lathe(profile, segs, seed, STRAW_TILE, 0.16);
+  // Buried foot ring, slightly drawn in, so the stack enters the ground.
+  const rb = profile[0][1];
+  profile.unshift([-0.30, rb * 0.97]);
+  // Low per-vertex jitter (facet noise) plus a large low-frequency lump: a rick
+  // is forked up by hand and bulges, it is not a turned dome.
+  const body = lathe(profile, segs, seed, STRAW_TILE, 0.05, 0.075 + hash2(seed, 9) * 0.04);
   body.rotateY(spin);
   body.rotateZ(lean);
   body.translate(x, gy, z);
   sink.straw.push(body);
+
+  // Trodden fringe: a ragged flared skirt of loose straw at the base. It is
+  // what blends a stack into the field instead of meeting the grass on a
+  // straight cut, and the ground-referenced contact tint darkens it as the
+  // compressed, damp bottom of the rick.
+  const fringe = lathe(
+    [[-0.10, rb * 1.30], [0.07, rb * 1.13], [0.24, rb * 0.95]],
+    segs, seed + 17, STRAW_TILE, 0.34, 0.06
+  );
+  fringe.rotateY(spin + 0.4);
+  fringe.translate(x, gy, z);
+  sink.straw.push(fringe);
 
   // Centre pole poking out of the crown.
   rotBox(sink, 'wood', 0.09, 0.42, 0.09, x, gy + top + 0.14, z, spin, TIMBER_TILE, seed);
 
   // Straw wisps at the shoulder and the base. A perfect solid of revolution has
   // a mathematically clean outline, which is the last thing a rick has: these
-  // slivers break it and give the base something to sit in.
-  for (let i = 0; i < 11; i++) {
-    const a = spin + (i / 11) * Math.PI * 2 + hash2(seed, i + 141) * 0.5;
-    const atBase = i % 3 !== 0;
-    const ry = atBase ? 0.05 + hash2(seed, i + 142) * 0.12 : bodyTop + hash2(seed, i + 143) * 0.35;
-    const rad = atBase ? r * (1.0 + hash2(seed, i + 144) * 0.32) : r * (0.90 + hash2(seed, i + 145) * 0.2);
+  // slivers break it, and the base ones lie radially out across the ground.
+  const WISPS = 20;
+  for (let i = 0; i < WISPS; i++) {
+    const a = spin + (i / WISPS) * Math.PI * 2 + hash2(seed, i + 141) * 0.5;
+    const atBase = i % 5 !== 0;
+    const ry = atBase ? 0.02 + hash2(seed, i + 142) * 0.07 : bodyTop + hash2(seed, i + 143) * 0.35;
+    const rad = atBase ? rb * (1.12 + hash2(seed, i + 144) * 0.34) : r * (0.90 + hash2(seed, i + 145) * 0.2);
     const len = 0.26 + hash2(seed, i + 146) * 0.30;
     const g = new THREE.BoxGeometry(len, 0.022, 0.055);
     mapBoxUVs(g, len, 0.022, 0.055, STRAW_TILE);
     offsetUVs(g, hash2(seed, i + 147), hash2(seed, i + 148));
-    g.rotateZ((hash2(seed, i + 149) - 0.5) * (atBase ? 0.5 : 1.4));
+    g.rotateZ((hash2(seed, i + 149) - 0.5) * (atBase ? 0.3 : 1.4));
     g.rotateY(-a);
     g.translate(x + Math.cos(a) * rad, gy + ry, z + Math.sin(a) * rad);
     sink.straw.push(g);
@@ -574,9 +684,9 @@ export function haystack(sink: PropSink, hf: Heightfield, x: number, z: number, 
 // -------------------------------------------------------- crates, barrels ----
 
 export function crate(sink: PropSink, hf: Heightfield, x: number, z: number, seed: number, stacked = false): void {
-  const gy = hf.height(x, z);
   sink.shadows.push({ x, z, hx: 0.46, hz: 0.46, h: stacked ? 1.25 : 0.72, k: 0.62 });
   const s = 0.58 + hash2(seed, 1) * 0.34;
+  const gy = seatMin(hf, x, z, s * 0.6) - 0.04;
   const rot = hash2(seed, 2) * Math.PI * 2;
   // 3.2 m tile puts roughly five plank widths across a crate face.
   const CT = 3.2;
@@ -602,17 +712,20 @@ export function crate(sink: PropSink, hf: Heightfield, x: number, z: number, see
   for (const ry of [0.12, 0.74]) {
     rotBox(sink, 'wood', s + 0.06, 0.08, s + 0.06, x, gy + s * 0.88 * ry, z, rot, TIMBER_TILE, seed + Math.round(ry * 100));
   }
+  // Collider: the AABB of a box of side s under any yaw is at most s * sqrt 2.
+  addCollider(sink, x, gy + s * 0.44, z, s * 1.42, s * 0.88, s * 1.42);
   if (stacked) {
     const s2 = s * 0.82;
     const rot2 = rot + (hash2(seed, 4) - 0.5) * 0.8;
     rotBox(sink, 'wood', s2, s2 * 0.88, s2, x + 0.05, gy + s * 0.88 + s2 * 0.44, z - 0.04, rot2, CT, seed + 137);
+    addCollider(sink, x + 0.05, gy + s * 0.88 + s2 * 0.44, z - 0.04, s2 * 1.42, s2 * 0.88, s2 * 1.42);
   }
 }
 
 export function barrel(sink: PropSink, hf: Heightfield, x: number, z: number, seed: number): void {
-  const gy = hf.height(x, z);
   const h = 0.86 + hash2(seed, 1) * 0.1;
   const r = 0.28;
+  const gy = seatMin(hf, x, z, hash2(seed, 5) > 0.78 ? h * 0.5 : r) - 0.03;
   const yaw = hash2(seed, 4) * Math.PI * 2;
   sink.shadows.push({ x, z, hx: r, hz: r, h: hash2(seed, 5) > 0.78 ? r * 1.9 : h, round: true, k: 0.60 });
   // 10 radial segments on a 0.28 m drum reads as a decagonal prism at 6 m. 18 is
@@ -632,8 +745,12 @@ export function barrel(sink: PropSink, hf: Heightfield, x: number, z: number, se
       hoop.translate(x + Math.cos(yaw) * h * t, gy + r * 0.95, z - Math.sin(yaw) * h * t);
       sink.roof.push(hoop);
     }
+    // AABB of the drum lying along (cos yaw, -sin yaw).
+    addCollider(sink, x, gy + r * 0.95, z,
+      Math.abs(Math.cos(yaw)) * h + 2 * r, 2 * r, Math.abs(Math.sin(yaw)) * h + 2 * r);
     return;
   }
+  addCollider(sink, x, gy + h / 2, z, 2 * r, h, 2 * r);
   const body = cylinder(r * 0.94, r * 0.94, h, SEG, ROOF_TILE);
   body.rotateY(yaw);
   body.translate(x, gy + h / 2, z);
@@ -658,7 +775,7 @@ export function barrel(sink: PropSink, hf: Heightfield, x: number, z: number, se
 
 /** A tipped-over log pile / firewood stack — cheap yard filler. */
 export function woodPile(sink: PropSink, hf: Heightfield, x: number, z: number, seed: number): void {
-  const gy = hf.height(x, z);
+  const gy = seatMin(hf, x, z, 0.75) - 0.04;
   const rot = hash2(seed, 1) * Math.PI;
   const rows = 2 + Math.floor(hash2(seed, 2) * 2);
   for (let r = 0; r < rows; r++) {

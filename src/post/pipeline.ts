@@ -42,6 +42,12 @@ export class PostPipeline {
   readonly grain: NoiseEffect;
   /** Screen-space contact occlusion; null on the lite/min stacks or ?noao. */
   ao: GroundAOEffect | null = null;
+  /**
+   * Work that renders into its own targets and belongs to this frame's GPU
+   * cost (the sky-cache band refresh). Runs at the head of render(), so the
+   * bench's and the profiler's timer around render() include it.
+   */
+  readonly preRender: Array<() => void> = [];
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera) {
     this.composer = new EffectComposer(renderer, {
@@ -122,6 +128,7 @@ export class PostPipeline {
   }
 
   render(dt: number): void {
+    for (const fn of this.preRender) fn();
     this.composer.render(dt);
   }
 

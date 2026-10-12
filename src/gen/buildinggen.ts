@@ -29,7 +29,33 @@ export const PIECE_CATS: readonly PieceCat[] = [
 export interface Collider {
   min: THREE.Vector3;
   max: THREE.Vector3;
+  /**
+   * Footing group (see footing()): world/buildings.ts drops this collider by the
+   * same delta it drops the group's geometry, so the two stay together.
+   */
+  footing?: number;
 }
+
+/**
+ * Ground-contact dressing (rubble, firewood stacks, a bale under a lean-to) is
+ * authored at local y ~ 0, but the building is seated at its DOOR, so on the
+ * downhill side local 0 can sit up to 1.25 m above the grass. Pieces tagged with
+ * a footing group are dropped by world/buildings.ts after the world transform,
+ * as one unit per group, until the group's base meets the rendered ground.
+ * Group ids are a deterministic module-level sequence (generation order is
+ * fixed), unique across buildings.
+ */
+let footSeq = 0;
+export function newFooting(): number {
+  return ++footSeq;
+}
+export function footing<T extends THREE.BufferGeometry>(g: T, id: number): T {
+  g.userData.footing = id;
+  return g;
+}
+/** How far posts, boards and stair stringers are carried below local 0, so they
+ *  reach the ground on any slope the 1.25 m corner gate admits. */
+export const FOOT_EXT = 1.35;
 
 export type GeoBag = Record<PieceCat, THREE.BufferGeometry[]>;
 
@@ -40,14 +66,27 @@ export interface BuildingPieces extends GeoBag {
   eaveY: number;
   /**
    * Half-extents of the CORE mass, excluding lean-tos, stairs, canopies and
-   * firewood. world/buildings.ts seats a building on the lowest of its four
-   * footprint corners and rejects anything whose corners disagree by more than
+   * firewood. world/buildings.ts seats a building's floor top on the ground at
+   * its door (clamped to the corner range), measures terrain intrusion over
+   * this footprint, and rejects anything whose corners disagree by more than
    * 1.25 m; deriving that footprint from the union of every collider meant a
    * 2 m lean-to reached further onto the slope than the house did and started
    * rejecting buildings that were perfectly seatable — which is what emptied
    * two of the five hero poses.
    */
   coreHalf: { x: number; z: number };
+  /**
+   * Local XZ of the main door's threshold centre, on the wall plane. The
+   * building's FLOOR TOP is seated on the ground AT THE DOOR (world/buildings.ts),
+   * so the door is always enterable with a ~0.02 m lip.
+   */
+  doorAt: { x: number; z: number };
+  /**
+   * Local Y of the walkable ground-floor top (slab top, or the shell floor).
+   * world/buildings.ts seats this TOP at the door ground (+0.02 m), so the
+   * threshold lip is inside the capsule's floor tolerance, not a step.
+   */
+  floorTop: number;
 }
 
 interface Opening {
@@ -76,7 +115,10 @@ export function emptyBag(): GeoBag {
 }
 
 export function emptyPieces(): BuildingPieces {
-  return { ...emptyBag(), colliders: [], lootSpots: [], eaveY: 3, coreHalf: { x: 4, z: 3 } };
+  return {
+    ...emptyBag(), colliders: [], lootSpots: [], eaveY: 3, coreHalf: { x: 4, z: 3 },
+    doorAt: { x: 0, z: 3 }, floorTop: 0.02,
+  };
 }
 
 /**
@@ -115,15 +157,88 @@ export function mapBoxUVs(geo: THREE.BufferGeometry, sx: number, sy: number, sz:
  * intended tight bands vanish — which is why every facade read flat. Sampling
  * every ~30 cm restores them. Small members stay at one segment.
  */
+/**
+ * UVs for elongated horizontal timber (rails, sills, drips, lintels, fascia,
+ * barge boards, logs, treads). The plank recipe varies its board joints along
+ * U (24 boards per tile), and mapBoxUVs runs U ALONG every horizontal member, so
+ * a rail got a dark joint across it every ~0.2 m and read as a chain of blocks.
+ * Here the side faces run U ACROSS the member and V along it, and U is snapped
+ * to a board centre so a face narrower than one board sits wholly inside it.
+ * Falls back to mapBoxUVs for anything not >3x longer than it is thick/tall.
+ * Call before any rotate/translate (object-local coordinates, box centred).
+ */
+export function mapTimberUVs(
+  geo: THREE.BufferGeometry, sx: number, sy: number, sz: number, m: number, seed: number
+): void {
+  const alongX = sx >= sz;
+  const L = alongX ? sx : sz;
+  const cross = alongX ? sz : sx;
+  if (L < 3 * Math.max(sy, cross)) { mapBoxUVs(geo, sx, sy, sz, m); return; }
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+  const nor = geo.getAttribute('normal') as THREE.BufferAttribute | undefined;
+  const uv = geo.getAttribute('uv') as THREE.BufferAttribute | undefined;
+  if (!pos || !nor || !uv) return;
+  const BOARDS = 24;
+  const ou = (Math.floor(hash2(seed, 7) * BOARDS) + 0.5) / BOARDS;
+  const ov = hash2(seed, 8) * 3.0;
+  for (let i = 0; i < pos.count; i++) {
+    const nx = Math.abs(nor.getX(i));
+    const ny = Math.abs(nor.getY(i));
+    const nz = Math.abs(nor.getZ(i));
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const a = alongX ? x : z;      // along the member
+    const c = alongX ? z : x;      // across it, horizontally
+    const nAlong = alongX ? nx : nz;
+    const nCross = alongX ? nz : nx;
+    if (ny >= nx && ny >= nz) uv.setXY(i, ou + c / m, ov + a / m);          // top / bottom
+    else if (nAlong >= nCross) uv.setXY(i, ou + c / m, ov + y / m);        // end grain
+    else uv.setXY(i, ou + y / m, ov + a / m);                               // side faces
+  }
+}
+
 export function heightSegments(sy: number): number {
   return sy > 0.85 ? Math.min(14, Math.max(2, Math.ceil(sy / 0.30))) : 1;
 }
 
 export function box(sx: number, sy: number, sz: number, x: number, y: number, z: number, tile: number): THREE.BufferGeometry {
   const g = new THREE.BoxGeometry(sx, sy, sz, 1, heightSegments(sy), 1);
-  mapBoxUVs(g, sx, sy, sz, tile);
+  // Exterior timber: boards run along horizontal members (mapTimberUVs falls
+  // back to mapBoxUVs for posts, slabs and anything not elongated).
+  if (tile === WOOD_TILE) {
+    mapTimberUVs(g, sx, sy, sz, tile, Math.round(x * 97) * 131 + Math.round(y * 89) * 17 + Math.round(z * 83));
+  } else {
+    mapBoxUVs(g, sx, sy, sz, tile);
+  }
   g.translate(x, y, z);
   return g;
+}
+
+/**
+ * A box whose UVs are mapped in the BUILDING's frame rather than its own
+ * centred one, plus a per-wall-run offset. box() maps before it translates, so
+ * every wall segment and every row restarted the texture: a grid of seams
+ * along every sill, head and jamb line across the facade.
+ */
+export function boxW(
+  sx: number, sy: number, sz: number, x: number, y: number, z: number,
+  tile: number, ou: number, ov: number, alongStep = 0
+): THREE.BufferGeometry {
+  // alongStep > 0 also tessellates the LONG horizontal axis (plaster wall runs):
+  // world/buildings.ts bakes the render-loss cluster field per vertex, so the
+  // facade needs a vertex column every ~0.6 m, not one per segment end.
+  const nAlong = alongStep > 0 ? Math.min(20, Math.max(1, Math.ceil(Math.max(sx, sz) / alongStep))) : 1;
+  const g = new THREE.BoxGeometry(sx, sy, sz, sx >= sz ? nAlong : 1, heightSegments(sy), sz > sx ? nAlong : 1);
+  g.translate(x, y, z);
+  mapBoxUVs(g, sx, sy, sz, tile);
+  offsetUVs(g, ou, ov);
+  return g;
+}
+
+/** Per-wall-run UV offset (shared by the run's segments and its gable). */
+export function runUVOffset(seed: number): [number, number] {
+  return [hash2(seed, 811) * 7.0, hash2(seed, 812) * 7.0];
 }
 
 /**
@@ -168,6 +283,12 @@ interface WallSpec {
   collide?: boolean;
   /** Emit frames, sills, panes and door slabs into wood/glass. */
   trim?: boolean;
+  /**
+   * This run is a gable end (or a verge side) with no eave overhanging it:
+   * world/buildings.ts then gives it the gable's light uniform shade, not the
+   * eave soot band, so the wall and the gable above it carry one tone.
+   */
+  noEave?: boolean;
 }
 
 /**
@@ -227,15 +348,19 @@ function wallRun(out: BuildingPieces, s: WallSpec): void {
     if (runStart >= 0) segs.push({ s: runStart, e: xs[xs.length - 1], y0, y1 });
   }
 
+  const [ou, ov] = runUVOffset(seed);
   for (const seg of segs) {
     const len = seg.e - seg.s;
     const h = seg.y1 - seg.y0;
     if (len < 0.02 || h < 0.02) continue;
     const cx = alongZ ? ox : ox + seg.s + len / 2;
     const cz = alongZ ? oz + seg.s + len / 2 : oz;
+    const step = tile === PLASTER_TILE ? 0.6 : 0;
     const g = alongZ
-      ? box(WALL_T, h, len, cx, seg.y0 + h / 2, cz, tile)
-      : box(len, h, WALL_T, cx, seg.y0 + h / 2, cz, tile);
+      ? boxW(WALL_T, h, len, cx, seg.y0 + h / 2, cz, tile, ou, ov, step)
+      : boxW(len, h, WALL_T, cx, seg.y0 + h / 2, cz, tile, ou, ov, step);
+    if (s.noEave) g.userData.noEave = true;
+    if (step > 0) g.userData.wallSeg = true;
     out[cat].push(g);
     if (collide) {
       out.colliders.push({
@@ -279,7 +404,12 @@ function openingTrim(
       ? box(sn, sy, su, ox + dn, cy, oz + uC + du, t)
       : box(su, sy, sn, ox + uC + du, cy, oz + dn, t);
     out[cat].push(g);
+    return g;
   };
+  // Window joinery is PAINTED (world/buildings.ts tintLocal reads userData.trim):
+  // light frames around dark glass, as in the reference street, not dark wood
+  // around navy panes. Same wood batch, so no extra draw call.
+  const trim = (g: THREE.BufferGeometry) => { if (o.door !== true) g.userData.trim = true; };
 
   const hOpen = o.top - o.sill;
   const isDoor = o.door === true;
@@ -293,14 +423,21 @@ function openingTrim(
   const inset = -outward * 0.07;
 
   // Jambs and head — the frame proper.
-  put('wood', 0.10, hOpen + 0.14, jambT, -(o.w / 2 + 0.05), o.sill + hOpen / 2, inset, WOOD_TILE);
-  put('wood', 0.10, hOpen + 0.14, jambT, o.w / 2 + 0.05, o.sill + hOpen / 2, inset, WOOD_TILE);
-  put('wood', o.w + 0.32, 0.13, jambT, 0, o.top + 0.065, inset, WOOD_TILE);
+  trim(put('wood', 0.10, hOpen + 0.14, jambT, -(o.w / 2 + 0.05), o.sill + hOpen / 2, inset, WOOD_TILE));
+  trim(put('wood', 0.10, hOpen + 0.14, jambT, o.w / 2 + 0.05, o.sill + hOpen / 2, inset, WOOD_TILE));
+  trim(put('wood', o.w + 0.32, 0.13, jambT, 0, o.top + 0.065, inset, WOOD_TILE));
   // Lintel: a band standing 0.12 m PROUD of the render over the head, so the
   // top of every opening carries its own cast shadow instead of dying into the
   // wall. This is the single cheapest thing that stops a window reading painted.
-  put(isDoor ? 'wood' : 'brick', o.w + 0.44, 0.15, WALL_T + 0.14, 0, o.top + 0.20,
-    outward * 0.055, isDoor ? WOOD_TILE : BRICK_TILE);
+  // On a plank wall a brick soldier course is impossible: there the head is a
+  // timber head board with a drip cap, and brick stays on rendered walls.
+  if (_tile === WOOD_TILE) {
+    put('wood', o.w + 0.20, 0.06, 0.08, 0, o.top + 0.10, outward * (WALL_T / 2 + 0.04), WOOD_TILE);
+    put('wood', o.w + 0.26, 0.025, 0.12, 0, o.top + 0.142, outward * (WALL_T / 2 + 0.06), WOOD_TILE);
+  } else {
+    put(isDoor ? 'wood' : 'brick', o.w + 0.44, 0.15, WALL_T + 0.14, 0, o.top + 0.20,
+      outward * 0.055, isDoor ? WOOD_TILE : BRICK_TILE);
+  }
   // Head soffit and side liners: dark surfaces filling the reveal so the opening
   // is already the darkest value on the facade before any cast shadow lands.
   put('intWood', o.w - 0.02, 0.05, 0.12, 0, o.top - 0.03, outward * 0.055, WOOD_TILE);
@@ -357,8 +494,16 @@ function openingTrim(
 
   // Muntins: one vertical, one horizontal — this is what makes a hole read as
   // a window at 40 m.
-  put('wood', 0.055, hOpen - 0.04, 0.06, 0, o.sill + hOpen / 2, dnMunt, WOOD_TILE);
-  put('wood', o.w - 0.08, 0.05, 0.06, 0, o.sill + hOpen * 0.56, dnMunt, WOOD_TILE);
+  trim(put('wood', 0.055, hOpen - 0.04, 0.06, 0, o.sill + hOpen / 2, dnMunt, WOOD_TILE));
+  trim(put('wood', o.w - 0.08, 0.05, 0.06, 0, o.sill + hOpen * 0.56, dnMunt, WOOD_TILE));
+  // Sash frame round the glass. The jambs and head sit inside the wall cut and
+  // the reveal liners are dark by design, so without this the only painted
+  // member a viewer saw was the muntin cross. 4 boxes in the wood batch.
+  trim(put('wood', o.w - 0.04, 0.05, 0.04, 0, o.top - 0.045, dnMunt, WOOD_TILE));
+  trim(put('wood', o.w - 0.04, 0.05, 0.04, 0, o.sill + 0.045, dnMunt, WOOD_TILE));
+  for (const sd of [-1, 1]) {
+    trim(put('wood', 0.05, hOpen - 0.04, 0.04, sd * (o.w / 2 - 0.045), o.sill + hOpen / 2, dnMunt, WOOD_TILE));
+  }
 
   const glassR = hash2(seed, k * 7 + 11);
   if (glassR > 0.30) {
@@ -425,7 +570,7 @@ function groundSkirt(out: BuildingPieces, w: number, d: number, seed: number, bu
     offsetUVs(g, hash2(seed, i * 3 + 406), hash2(seed, i * 3 + 407));
     g.rotateY(hash2(seed, i * 3 + 408) * Math.PI);
     g.translate(x, 0.02 + hash2(seed, i * 3 + 409) * 0.05, z);
-    out.brick.push(g);
+    out.brick.push(footing(g, newFooting()));
   }
 }
 
@@ -445,7 +590,7 @@ function leanTo(out: BuildingPieces, w: number, d: number, wallH: number, seed: 
   for (let i = 0; i < 2; i++) {
     const px = side * (w / 2 + lw - 0.14);
     const pz = lz + (i - 0.5) * (ld - 0.28);
-    out.wood.push(box(0.14, lh, 0.14, px, lh / 2, pz, WOOD_TILE));
+    out.wood.push(box(0.14, lh + FOOT_EXT, 0.14, px, (lh - FOOT_EXT) / 2, pz, WOOD_TILE));
   }
   // Ledger against the wall, then the slab dropping outward.
   out.wood.push(box(0.10, 0.16, ld, side * (w / 2 + 0.05), lh + 0.34, lz, WOOD_TILE));
@@ -455,22 +600,29 @@ function leanTo(out: BuildingPieces, w: number, d: number, wallH: number, seed: 
   slab.translate(lx, lh + 0.30 - 0.115 * (lw + 0.34) / 2 + 0.06, lz);
   out.roof.push(slab);
   // Back board so the lean-to is not see-through from the yard.
-  out.wood.push(box(0.09, lh, ld, side * (w / 2 + lw - 0.05), lh / 2, lz, WOOD_TILE));
-  out.colliders.push({
-    min: new THREE.Vector3(Math.min(side * (w / 2), lx + lw / 2 * side) - 0.1, 0, lz - ld / 2),
-    max: new THREE.Vector3(Math.max(side * (w / 2), lx + lw / 2 * side) + 0.1, lh, lz + ld / 2),
-  });
-  // Firewood stacked under it — the reason a lean-to exists.
+  out.wood.push(box(0.09, lh + FOOT_EXT, ld, side * (w / 2 + lw - 0.05), (lh - FOOT_EXT) / 2, lz, WOOD_TILE));
+  // Solid members only (it has open ends): the two posts, the back board, the
+  // firewood stack below, and a thin slab at roof height. Posts and board are
+  // carried FOOT_EXT below local 0 (seated at the door, local 0 can float).
+  for (let i = 0; i < 2; i++) {
+    addCollider(out, side * (w / 2 + lw - 0.14), (lh - FOOT_EXT) / 2, lz + (i - 0.5) * (ld - 0.28), 0.16, lh + FOOT_EXT, 0.16);
+  }
+  addCollider(out, side * (w / 2 + lw - 0.05), (lh - FOOT_EXT) / 2, lz, 0.12, lh + FOOT_EXT, ld);
+  addCollider(out, lx, lh + 0.30, lz, lw + 0.34, 0.24, ld + 0.24);
+  // Firewood stacked under it — the reason a lean-to exists. One footing
+  // group: the stack and its collider drop to the ground together.
+  const fw = newFooting();
   const rows = 3;
   for (let r = 0; r < rows; r++) {
     for (let i = 0; i < 4 - Math.floor(r / 2); i++) {
       const g = new THREE.BoxGeometry(lw * 0.8, 0.17, 0.17);
-      mapBoxUVs(g, lw * 0.8, 0.17, 0.17, WOOD_TILE);
-      offsetUVs(g, hash2(seed, r * 11 + i + 81), hash2(seed, r * 11 + i + 82));
+      mapTimberUVs(g, lw * 0.8, 0.17, 0.17, WOOD_TILE, seed + r * 11 + i + 81);
       g.translate(lx, 0.10 + r * 0.185, lz - ld * 0.3 + i * 0.19);
-      out.wood.push(g);
+      out.wood.push(footing(g, fw));
     }
   }
+  addCollider(out, lx, 0.30, lz - ld * 0.3 + 0.285, lw * 0.8, 0.60, 0.76);
+  out.colliders[out.colliders.length - 1].footing = fw;
 }
 
 /** External timber stair to a first-floor door — a two-storey-only silhouette. */
@@ -484,8 +636,16 @@ function externalStair(out: BuildingPieces, w: number, d: number, floorH: number
   for (let i = 0; i < steps; i++) {
     out.wood.push(box(1.0, 0.075, going, x, rise * (i + 1), z0 + going * i, WOOD_TILE));
     if (i % 3 === 0) {
-      out.wood.push(box(0.10, rise * (i + 1), 0.10, x + side * 0.42, rise * (i + 1) / 2, z0 + going * i, WOOD_TILE));
+      const ph = rise * (i + 1) + FOOT_EXT;
+      out.wood.push(box(0.10, ph, 0.10, x + side * 0.42, rise * (i + 1) - ph / 2, z0 + going * i, WOOD_TILE));
     }
+  }
+  // Brick foot under the first treads, carried below local 0: seated at the
+  // door, the stair's base can stand above a falling slope, and treads hanging
+  // in the air read as a prop placed on a plane.
+  {
+    const bh = rise * 2 + FOOT_EXT;
+    out.brick.push(box(1.04, bh, going * 2 + 0.2, x, rise * 2 - bh / 2, z0 + going * 0.5, BRICK_TILE));
   }
   // Landing and handrail.
   out.wood.push(box(1.1, 0.09, 0.95, x, floorH + 0.28, z0 + going * steps + 0.4, WOOD_TILE));
@@ -495,7 +655,7 @@ function externalStair(out: BuildingPieces, w: number, d: number, floorH: number
   rail.translate(x + side * 0.44, floorH * 0.62, z0 + going * steps * 0.5 + 0.2);
   out.wood.push(rail);
   out.colliders.push({
-    min: new THREE.Vector3(Math.min(x - 0.55, x + 0.55), 0, z0 - 0.2),
+    min: new THREE.Vector3(Math.min(x - 0.55, x + 0.55), -FOOT_EXT, z0 - 0.2),
     max: new THREE.Vector3(Math.max(x - 0.55, x + 0.55), floorH + 0.4, z0 + going * steps + 0.9),
   });
 }
@@ -538,7 +698,7 @@ function gableRoof(out: BuildingPieces, spec: RoofSpec): void {
   for (const side of [-1, 1]) {
     for (const end of [-1, 1]) {
       const g = new THREE.BoxGeometry(slope, 0.17, 0.09);
-      mapBoxUVs(g, slope, 0.17, 0.09, WOOD_TILE);
+      mapTimberUVs(g, slope, 0.17, 0.09, WOOD_TILE, seed + side * 5 + end * 11 + 40);
       g.rotateZ(-side * ang);
       g.translate(side * halfW * 0.5, wallH + pitch / 2 - 0.10, end * (d / 2 + overhang + 0.045));
       out.wood.push(g);
@@ -553,8 +713,16 @@ function gableRoof(out: BuildingPieces, spec: RoofSpec): void {
   shape.closePath();
   for (const side of [-1, 1]) {
     const g = new THREE.ExtrudeGeometry(shape, { depth: WALL_T, bevelEnabled: false });
-    scaleUVs(g, 1 / PLASTER_TILE);
     g.translate(0, wallH, side * (d / 2) - WALL_T / 2);
+    // Mapped in the building frame with the offset of the wall run below it
+    // (front run seeded `seed`, back run `seed + 3`), so the render carries on
+    // up into the gable instead of restarting at the eave line.
+    mapBoxUVs(g, 0, 0, 0, PLASTER_TILE);
+    const [gu, gv] = runUVOffset(side > 0 ? seed : seed + 3);
+    offsetUVs(g, gu, gv);
+    // No eave overhangs a gable (only a 0.3-0.56 m rake), so world/buildings.ts
+    // must not paint the whole triangle with the eave soot band.
+    g.userData.gable = true;
     out.plaster.push(g);
   }
 
@@ -717,8 +885,9 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
     const sideB: Opening[] = [{ s: d * 0.32, w: 0.44, sill: 1.62, top: 1.86 }];
     wallRun(out, { cat: 'wood', length: w, height: h, ox: -w / 2, oz: -d / 2, alongZ: false, openings: backWin, tile: WOOD_TILE, outward: -1, seed: seed + 11 });
     wallRun(out, { cat: 'wood', length: w, height: h, ox: -w / 2, oz: d / 2, alongZ: false, openings: [door], tile: WOOD_TILE, outward: 1, seed });
-    wallRun(out, { cat: 'wood', length: d, height: h, ox: -w / 2, oz: -d / 2, alongZ: true, openings: sideWin, tile: WOOD_TILE, outward: -1, seed });
-    wallRun(out, { cat: 'wood', length: d, height: h, ox: w / 2, oz: -d / 2, alongZ: true, openings: sideB, tile: WOOD_TILE, outward: 1, seed: seed + 13 });
+    // Mono-pitch: the eaves run along +-Z; the +-X runs sit under a verge only.
+    wallRun(out, { cat: 'wood', length: d, height: h, ox: -w / 2, oz: -d / 2, alongZ: true, openings: sideWin, tile: WOOD_TILE, outward: -1, seed, noEave: true });
+    wallRun(out, { cat: 'wood', length: d, height: h, ox: w / 2, oz: -d / 2, alongZ: true, openings: sideB, tile: WOOD_TILE, outward: 1, seed: seed + 13, noEave: true });
     interiorShell(out, w, d, 0.02, h, WOOD_TILE);
 
     // Mono-pitch lid. The slab is rotated about its own centre and then lifted
@@ -759,19 +928,23 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
       // so the trapezoid keeps the slab's sense instead of mirroring it.
       tri.rotateY(-Math.PI / 2);
       tri.translate(s * (w / 2 - WALL_T / 2) + WALL_T / 2, h, 0);
+      // The +-X wall runs below carry noEave (1 - 0.7*0.12); untagged, this
+      // filler took the full eave band (1 - 0.7*0.60) and left a 1.58x step
+      // along the eave line on both verges of every shed.
+      tri.userData.gable = true;
       out.wood.push(tri);
     }
     // Fascia along both eaves and verge boards down both rakes.
     for (const s of [-1, 1]) {
       const fg = new THREE.BoxGeometry(w + 0.66, 0.20, 0.09);
-      mapBoxUVs(fg, w + 0.66, 0.20, 0.09, WOOD_TILE);
+      mapTimberUVs(fg, w + 0.66, 0.20, 0.09, WOOD_TILE, seed + s * 3 + 50);
       fg.rotateX(-PITCH);
       fg.translate(0, yU(s * roofD / 2) - 0.04, s * (roofD / 2));
       out.wood.push(fg);
     }
     for (const s of [-1, 1]) {
       const vg = new THREE.BoxGeometry(0.08, 0.18, roofD);
-      mapBoxUVs(vg, 0.08, 0.18, roofD, WOOD_TILE);
+      mapTimberUVs(vg, 0.08, 0.18, roofD, WOOD_TILE, seed + s * 3 + 60);
       vg.rotateX(-PITCH);
       vg.translate((s * (w + 0.66)) / 2, h + 0.02 + halfRise, 0);
       out.wood.push(vg);
@@ -786,17 +959,19 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
     // box from whichever face the camera happens to see.
     if (r(31) > 0.42) {
       const fs = r(32) > 0.5 ? 1 : -1;
+      const fw = newFooting();
       for (let row = 0; row < 3; row++) {
         for (let i = 0; i < 3; i++) {
           const g = new THREE.BoxGeometry(0.17, 0.17, d * 0.62);
-          mapBoxUVs(g, 0.17, 0.17, d * 0.62, WOOD_TILE);
-          offsetUVs(g, hash2(seed, row * 7 + i + 61), hash2(seed, row * 7 + i + 62));
+          mapTimberUVs(g, 0.17, 0.17, d * 0.62, WOOD_TILE, seed + row * 7 + i + 61);
           g.translate(fs * (w / 2 + 0.14 + i * 0.185), 0.10 + row * 0.18, (r(33) - 0.5) * 0.5);
-          out.wood.push(g);
+          out.wood.push(footing(g, fw));
         }
       }
     }
     out.lootSpots.push(new THREE.Vector3(0, 0.2, 0));
+    out.doorAt = { x: 0, z: d / 2 };
+    out.floorTop = 0.02;
     return out;
   }
 
@@ -807,8 +982,9 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
     out.eaveY = h;
     out.coreHalf = { x: w / 2, z: d / 2 };
     const bigDoor: Opening = { s: w / 2 - 1.6, w: 3.2, sill: 0, top: 2.9, door: true };
-    wallRun(out, { cat: 'wood', length: w, height: h, ox: -w / 2, oz: -d / 2, alongZ: false, openings: [bigDoor], tile: WOOD_TILE, outward: -1, seed });
-    wallRun(out, { cat: 'wood', length: w, height: h, ox: -w / 2, oz: d / 2, alongZ: false, openings: [], tile: WOOD_TILE, outward: 1, seed });
+    // +-Z runs are gable ends under gableRoof (its eaves run along +-X).
+    wallRun(out, { cat: 'wood', length: w, height: h, ox: -w / 2, oz: -d / 2, alongZ: false, openings: [bigDoor], tile: WOOD_TILE, outward: -1, seed, noEave: true });
+    wallRun(out, { cat: 'wood', length: w, height: h, ox: -w / 2, oz: d / 2, alongZ: false, openings: [], tile: WOOD_TILE, outward: 1, seed, noEave: true });
     wallRun(out, {
       cat: 'wood', length: d, height: h, ox: -w / 2, oz: -d / 2, alongZ: true,
       openings: [{ s: d / 2 - 0.7, w: 1.4, sill: 0.9, top: 2.2 }], tile: WOOD_TILE, outward: -1, seed,
@@ -837,7 +1013,7 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
       for (let i = 0; i < 4; i++) {
         const px = w / 2 + 0.2 + (i % 2) * (lw - 0.4);
         const pz = (Math.floor(i / 2) - 0.5) * (d - 1.2);
-        out.wood.push(box(0.16, lh, 0.16, px, lh / 2, pz, WOOD_TILE));
+        out.wood.push(box(0.16, lh + FOOT_EXT, 0.16, px, (lh - FOOT_EXT) / 2, pz, WOOD_TILE));
       }
       const slab = new THREE.BoxGeometry(lw + 0.5, 0.1, d);
       mapBoxUVs(slab, lw + 0.5, 0.1, d, ROOF_TILE);
@@ -845,10 +1021,23 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
       slab.rotateZ(-0.26);
       slab.translate(lx, lh + 0.15 - 0.257 * ((lw + 0.5) / 2), 0);
       out.roof.push(slab);
-      out.straw.push(box(1.2, 0.6, 0.8, lx, 0.3, d * 0.2, STRAW_TILE));
-      addCollider(out, lx, lh / 2, 0, lw, lh, d);
+      const bale = newFooting();
+      out.straw.push(footing(box(1.2, 0.6, 0.8, lx, 0.3, d * 0.2, STRAW_TILE), bale));
+      // Solid members only: an open-sided shelter on four posts is not a
+      // 2.4-3.5 m x 8 m solid block. Posts, the bale, and a thin slab at roof
+      // height to stand on and to stop rounds.
+      for (let i = 0; i < 4; i++) {
+        const px = w / 2 + 0.2 + (i % 2) * (lw - 0.4);
+        const pz = (Math.floor(i / 2) - 0.5) * (d - 1.2);
+        addCollider(out, px, (lh - FOOT_EXT) / 2, pz, 0.2, lh + FOOT_EXT, 0.2);
+      }
+      addCollider(out, lx, 0.3, d * 0.2, 1.2, 0.6, 0.8);
+      out.colliders[out.colliders.length - 1].footing = bale;
+      addCollider(out, lx, lh + 0.02, 0, lw + 0.5, 0.22, d);
     }
     out.lootSpots.push(new THREE.Vector3(-w * 0.25, 0.2, 0), new THREE.Vector3(w * 0.25, 0.2, d * 0.2));
+    out.doorAt = { x: 0, z: -d / 2 };
+    out.floorTop = 0.02;
     return out;
   }
 
@@ -885,18 +1074,53 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
   const winsSide: Opening[] = [{ s: d / 2 - winW / 2, w: winW, sill: sideSill, top: sideSill + winH }];
   if (floors === 2) winsSide.push({ s: d / 2 - winW / 2, w: winW, sill: floorH + sideSill, top: floorH + sideSill + winH });
 
-  wallRun(out, { cat: 'plaster', length: w, height: h, ox: -w / 2, oz: d / 2, alongZ: false, openings: winsFront, tile: PLASTER_TILE, outward: 1, seed });
-  wallRun(out, { cat: 'plaster', length: w, height: h, ox: -w / 2, oz: -d / 2, alongZ: false, openings: winsBack, tile: PLASTER_TILE, outward: -1, seed: seed + 3 });
+  // Front and back are the GABLE ends (gableRoof's eaves run along +-X), so
+  // they take the gable's tone, not the eave band, and meet it with no seam.
+  wallRun(out, { cat: 'plaster', length: w, height: h, ox: -w / 2, oz: d / 2, alongZ: false, openings: winsFront, tile: PLASTER_TILE, outward: 1, seed, noEave: true });
+  wallRun(out, { cat: 'plaster', length: w, height: h, ox: -w / 2, oz: -d / 2, alongZ: false, openings: winsBack, tile: PLASTER_TILE, outward: -1, seed: seed + 3, noEave: true });
   wallRun(out, { cat: 'plaster', length: d, height: h, ox: -w / 2, oz: -d / 2, alongZ: true, openings: winsSide, tile: PLASTER_TILE, outward: -1, seed: seed + 5 });
   wallRun(out, { cat: 'plaster', length: d, height: h, ox: w / 2, oz: -d / 2, alongZ: true, openings: winsSide, tile: PLASTER_TILE, outward: 1, seed: seed + 7 });
+
+  // Corner pilasters: 28 cm wide, 4 cm proud of both faces, inner faces flush
+  // with the inside of the wall. A plain box corner has no relief at all; a
+  // pilaster throws a hard vertical shadow line down the facade under any sun
+  // and frames each wall as a panel, which is the reference street's grammar.
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const pg = boxW(0.28, h + 0.02, 0.28, sx * (w / 2 + 0.02), (h + 0.02) / 2, sz * (d / 2 + 0.02),
+        PLASTER_TILE, hash2(seed, 900 + sx + sz * 3), hash2(seed, 901 + sx + sz * 3));
+      pg.userData.pilaster = true;
+      out.plaster.push(pg);
+    }
+  }
+  // String course between storeys on the two-storey houses: a 16 cm band, 5 cm
+  // proud, so the upper floor reads as a floor and the facade gets a second
+  // horizontal shadow line besides the eave. Centred on the OUTER face (the
+  // wall is WALL_T thick about its plane) and long enough to wrap the corners
+  // past the pilasters (pilaster face +0.16, course face +0.17 off the plane).
+  if (floors === 2) {
+    const sy = floorH + 0.02;
+    for (const sz of [-1, 1]) {
+      const sg = boxW(w + WALL_T + 0.10, 0.16, 0.10, 0, sy, sz * (d / 2 + WALL_T / 2), PLASTER_TILE, 0.3, 0.7);
+      sg.userData.pilaster = true;
+      sg.userData.noEave = true;
+      out.plaster.push(sg);
+    }
+    for (const sx of [-1, 1]) {
+      const sg = boxW(0.10, 0.16, d + WALL_T + 0.10, sx * (w / 2 + WALL_T / 2), sy, 0, PLASTER_TILE, 0.6, 0.2);
+      sg.userData.pilaster = true;
+      out.plaster.push(sg);
+    }
+  }
 
   // Floor slab + foundation skirt (hides terrain poking through on slopes).
   // The skirt is brick, not render: on a slope the exposed sliver used to read
   // as a strip of white paper under the wall.
   out.wood.push(box(w, 0.14, d, 0, 0.07, 0, WOOD_TILE));
-  // 2.6 m of buried skirt, because the building is seated at the LOWEST of its
-  // four footprint corners (world/buildings.ts): the surplus has to be buried,
-  // not left hanging as a bowed strip of daylight under the uphill wall.
+  // 2.6 m of buried skirt, because the floor top is seated on the ground at the
+  // door (world/buildings.ts): with the door on the uphill side the downhill
+  // corners sit up to 1.25 m above grade, and the skirt has to reach down and
+  // bury that gap, not leave it hanging as a strip of daylight under the wall.
   groundSkirt(out, w, d, seed + 29, 2.6);
 
   interiorShell(out, w, d, 0.13, h, PLASTER_TILE);
@@ -935,13 +1159,13 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
   // Firewood stack against a gable on some plots.
   if (r(43) > 0.62) {
     const fs = r(44) > 0.5 ? 1 : -1;
+    const fw = newFooting();
     for (let row = 0; row < 4; row++) {
       for (let i = 0; i < 3; i++) {
         const g = new THREE.BoxGeometry(0.18, 0.18, 1.5);
-        mapBoxUVs(g, 0.18, 0.18, 1.5, WOOD_TILE);
-        offsetUVs(g, hash2(seed, row * 9 + i + 121), hash2(seed, row * 9 + i + 122));
+        mapTimberUVs(g, 0.18, 0.18, 1.5, WOOD_TILE, seed + row * 9 + i + 121);
         g.translate(fs * (w / 2 + 0.18 + i * 0.19), 0.11 + row * 0.19, (r(45) - 0.5) * d * 0.4);
-        out.wood.push(g);
+        out.wood.push(footing(g, fw));
       }
     }
   }
@@ -954,6 +1178,10 @@ export function generateBuilding(kind: BuildingKind, seed: number): BuildingPiec
 
   out.lootSpots.push(new THREE.Vector3(-w * 0.28, 0.25, -d * 0.2));
   if (r(9) > 0.5) out.lootSpots.push(new THREE.Vector3(w * 0.3, 0.25, d * 0.22));
-  if (floors === 2) out.lootSpots.push(new THREE.Vector3(0, floorH + 0.3, 0));
+  // No upper-storey spot: the first floor has no stair and no door (the
+  // external stair ends at a window), and LootField gives interior spots first
+  // claim, so a spot up there was loot no player could ever reach.
+  out.doorAt = { x: -w / 2 + doorS + 0.575, z: d / 2 };
+  out.floorTop = 0.14;
   return out;
 }

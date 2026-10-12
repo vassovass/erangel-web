@@ -65,6 +65,12 @@ export interface CharShaderKnobs {
   wrap: number;
   /** How much of the wrap delta is added back (0..1). */
   wrapK: number;
+  /** Grazing cloth sheen gain on the lit side (cloth slots only). */
+  sheen: number;
+  /** Fold relief amplitude, metres of height at full fold mask. */
+  foldDepth: number;
+  /** Metres added to the sun shadow's normalBias for character lookups. */
+  shadowNormalExtra: number;
 }
 
 export const CHAR_SHADER: CharShaderKnobs = {
@@ -80,10 +86,23 @@ export const CHAR_SHADER: CharShaderKnobs = {
   // legible at roughly 60-90, held up by sky fill and bounce. 18% plus a wider
   // wrap puts the terminator roll-off back and stops the shadow side from
   // reaching true black anywhere on the figure.
-  skyIrradiance: new THREE.Color(2.10, 2.75, 4.02),
-  groundIrradiance: new THREE.Color(2.46, 1.98, 1.27),
+  //
+  // xint c2 (review-1 major): dark kit still crushed shade-side (p50 18-23
+  // against shadowed road ~40). The probe is now weighted by `up` (was up^2,
+  // which handed side-facing normals mostly ground bounce) and lifted: sky
+  // x1.5, ground to sun x dirt 0.3 x half-hemisphere (~3). Uniforms only.
+  skyIrradiance: new THREE.Color(3.15, 4.12, 6.03),
+  groundIrradiance: new THREE.Color(3.40, 2.80, 1.80),
   wrap: 0.38,
   wrapK: 0.70,
+  // Overnight char c1. A cloth sheen is what separates "fabric" from "matte
+  // plastic" at 8-25m: a lit, grazing-angle lift tinted by the cloth itself.
+  sheen: 0.10,
+  // 7.5mm of height on an 8.5cm fold is ~0.55 rad of slope at the crest: a
+  // crease you read as a crease, not a ripple.
+  foldDepth: 0.0075,
+  /** Metres added to the sun shadow's normalBias for character lookups (acne). */
+  shadowNormalExtra: 0.03,
 };
 
 /** Patches a MeshStandardMaterial to read the per-vertex `aSurf` stream. */
@@ -96,49 +115,84 @@ export function patchCharacterMaterial(m: THREE.MeshStandardMaterial): void {
     shader.uniforms.uGndIrr = { value: CHAR_SHADER.groundIrradiance };
     shader.uniforms.uWrap = { value: CHAR_SHADER.wrap };
     shader.uniforms.uWrapK = { value: CHAR_SHADER.wrapK };
+    shader.uniforms.uSheen = { value: CHAR_SHADER.sheen };
+    shader.uniforms.uFoldDepth = { value: CHAR_SHADER.foldDepth };
 
+    // aFold = (fold mask, per-bot noise offset). Both are baked per vertex in
+    // bakeShading(): the mask peaks at the elbow, knee, waist, crotch and ankle
+    // on garment slots only, and the offset is one constant per bot so a squad
+    // stops wearing the identical grain and weave phase at the same places
+    // (a per-object uniform cannot do it: the material is shared and three
+    // skips the re-upload between consecutive objects using it).
     shader.vertexShader =
-      'attribute vec3 aSurf;\nattribute float aAO;\n' +
-      'varying vec3 vSurf;\nvarying vec3 vBindP;\nvarying float vAO;\n' + shader.vertexShader;
+      'attribute vec3 aSurf;\nattribute float aAO;\nattribute vec2 aFold;\n' +
+      'varying vec3 vSurf;\nvarying vec3 vBindP;\nvarying float vAO;\nvarying vec2 vFold;\n' +
+      shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace(
       '#include <begin_vertex>',
-      '#include <begin_vertex>\n\tvSurf = aSurf;\n\tvBindP = transformed;\n\tvAO = aAO;'
+      '#include <begin_vertex>\n\tvSurf = aSurf;\n\tvBindP = transformed;\n\tvAO = aAO;\n\tvFold = aFold;'
+    );
+    // Extra shadow-lookup normal offset for bodies only (xint). The crosshatch
+    // the char critics read as elbow/cuff z-fighting survived c2's geometry
+    // standoffs because it is shadow ACNE: limbs are 4-6 cm tubes, so every
+    // forearm and wrist has a terminator band where the PCF lookup flips
+    // lit/shadowed per texel, and the key WRAP term (which reads the shadowed
+    // light past the terminator) paints that band. Sampling 3 cm out along the
+    // normal puts the terminator lookup outside the limb: self-acne goes, an
+    // external shadow (barn, tree) still lands. Per vertex, no fragment cost.
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <shadowmap_vertex>',
+      THREE.ShaderChunk.shadowmap_vertex.replace(
+        /directionalLightShadows\[ i \]\.shadowNormalBias/g,
+        '( directionalLightShadows[ i ].shadowNormalBias + ' + CHAR_SHADER.shadowNormalExtra.toFixed(4) + ' )'
+      )
     );
 
     shader.fragmentShader =
-      'varying vec3 vSurf;\nvarying vec3 vBindP;\nvarying float vAO;\n' +
+      'varying vec3 vSurf;\nvarying vec3 vBindP;\nvarying float vAO;\nvarying vec2 vFold;\n' +
       'uniform vec3 uRim;\nuniform float uRimK;\nuniform float uDetail;\n' +
       'uniform vec3 uSkyIrr;\nuniform vec3 uGndIrr;\nuniform float uWrap;\nuniform float uWrapK;\n' +
+      'uniform float uSheen;\nuniform float uFoldDepth;\n' +
       NOISE +
+      /* glsl */ `
+// Band-limit for a bind-space octave of f cycles/metre: 1 well under Nyquist,
+// 0 by the time one cycle spans two pixels. Every procedural octave takes it,
+// or its derivative turns into per-pixel speckle with no TAA to resolve it.
+float csBand(float f, float fw) { return 1.0 - smoothstep(0.25, 0.5, f * fw); }
+// Compression folds: horizontal rings in bind space (every limb hangs straight
+// down in the bind pose, so a fold ring is a function of bind y), warped round
+// the limb by low-y / high-xz noise so the rings break into creases.
+const float CS_FOLD_F = 11.76; // 1 / 0.085m
+float csFoldPhase(vec3 bp, float y) {
+  return y * (6.2831853 * CS_FOLD_F) + 2.6 * csNoise(bp * vec3(6.0, 1.3, 6.0));
+}
+` +
       shader.fragmentShader;
 
     // --- albedo break-up ------------------------------------------------------
-    // Cycle 3 had ZERO albedo variation: every slot rendered as one exact flat
-    // vertex colour, and the only relief in the whole program was an isotropic
-    // micro-NORMAL that faded out at 14m — i.e. the surface response died at the
-    // bottom of the 8-40m band it exists to serve, leaving every bot at 20m and
-    // 40m a pure flat silhouette. Three terms, all in bind space so they stick
-    // to the cloth as the skeleton moves:
-    //   grain  3 octaves of value noise at 2-6 cycles/m, remapped 0.84..1.10
-    //   grime  cavity soiling, cloth/leather/nylon only, mix(0.74,1.0,ao)
-    //   wear   edge lightening where the cavity term says a surface is proud
-    // The reference jacket swings roughly 30% in value from grime at the cuffs
-    // and elbows; this is that, driven off geometry rather than a hand-painted
-    // map there is no budget to author.
+    // Three terms, all in bind space so they stick to the cloth as the skeleton
+    // moves: a three-octave grain, cavity grime on fabric, and fold troughs.
+    // The old "edge wear" term (pow(1 - ao, 3)) brightened INSIDE cavities,
+    // the opposite of its comment, and is gone. Grime is softer (0.82, not
+    // 0.74) because aAO is now the occluder/shelf cavity term only and the
+    // albedo no longer carries a second copy of it.
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <color_fragment>',
       /* glsl */ `#include <color_fragment>
 	{
-		float gA = csNoise(vBindP * 2.4);
-		float gB = csNoise(vBindP * 6.3);
-		float gC = csNoise(vBindP * 16.5);
+		vec3 bp = vBindP + vFold.y * vec3(17.1, 9.3, 5.7);
+		float fw = max(length(fwidth(vBindP)), 1e-5);
+		float gA = csNoise(bp * 2.4);
+		float gB = mix(0.5, csNoise(bp * 6.3), csBand(6.3, fw));
+		float gC = mix(0.5, csNoise(bp * 16.5), csBand(16.5, fw));
 		float grain = 0.84 + (gA * 0.50 + gB * 0.32 + gC * 0.18) * 0.26;
 		// Fabric-family mask: high roughness, non-metal. Skin (0.62) and helmet
 		// shell stay out of the grime pass; cotton, nylon and pack take it all.
 		float clothK = smoothstep(0.66, 0.86, vSurf.x) * (1.0 - vSurf.y);
-		float grime = mix(1.0, mix(0.74, 1.0, vAO), clothK);
-		float wear = pow(1.0 - vAO, 3.0) * 0.20 * clothK;
-		diffuseColor.rgb *= grain * grime * (1.0 + wear);
+		float grime = mix(1.0, mix(0.82, 1.0, vAO), clothK);
+		float fk = vFold.x * csBand(CS_FOLD_F, fw);
+		float trough = fk * (0.5 - 0.5 * sin(csFoldPhase(bp, vBindP.y)));
+		diffuseColor.rgb *= grain * grime * (1.0 - 0.24 * trough);
 	}`
     );
 
@@ -152,30 +206,30 @@ export function patchCharacterMaterial(m: THREE.MeshStandardMaterial): void {
       '#include <metalnessmap_fragment>\n\tmetalnessFactor = vSurf.y;'
     );
 
-    // Micro-normal. The height field is sampled in BIND space so the weave
-    // sticks to the cloth as the skeleton moves; the gradient is resolved into
-    // real per-metre slope, so the strength does not depend on screen scale.
+    // Relief: weave + micro-noise + folds as ONE bind-space height field (in
+    // metres), resolved into a real per-metre slope from screen derivatives so
+    // the strength does not depend on screen scale. Each octave is band-limited
+    // on its own (the old version faded everything together from 28m, while
+    // the 2.2cm, 3.4cm and 7.7cm octaves had already crossed Nyquist at about
+    // 7m, 10m and 23m and turned into speckle).
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <normal_fragment_maps>',
       /* glsl */ `#include <normal_fragment_maps>
 	{
 		float dist = length(vViewPosition);
-		// 14->30 killed the micro-relief at 14m, which is the BOTTOM of the band
-		// these characters are judged in. It now survives to 60m.
-		float fade = 1.0 - smoothstep(28.0, 60.0, dist);
-		if (fade > 0.004) {
-			// An ANISOTROPIC weave, not isotropic noise. Isotropic noise on skin
-			// is the "cottage cheese" read at close range and on cloth it is
-			// lumpy latex; a woven grain has two axes and a per-surface pitch, so
-			// cotton, nylon and skin stop sharing one texture.
-			//
-			// AMPLITUDE IS THE WHOLE GAME HERE. A two-axis sinusoid resolves into
-			// a hard plaid the moment its gradient rivals the noise term's, and
-			// at 0.17 it turned every garment into gingham. It has to stay a
-			// grain you read as texture, never as a pattern you can count.
+		if (dist < 60.0) {
+			vec3 bp = vBindP + vFold.y * vec3(17.1, 9.3, 5.7);
+			float fw = max(length(fwidth(vBindP)), 1e-5);
+			// An ANISOTROPIC weave, not isotropic noise; amplitude stays a grain
+			// you read as texture, never as a plaid you can count.
 			float wk = 70.0 + 130.0 * vSurf.x;
-			float weave = (sin(vBindP.x * wk) + sin(vBindP.y * wk * 0.79)) * 0.045;
-			float h = weave + csNoise(vBindP * 46.0) * 0.36 + csNoise(vBindP * 13.0) * 0.32;
+			float weave = (sin(bp.x * wk) + sin(bp.y * wk * 0.79)) * 0.045 * csBand(wk * 0.159155, fw);
+			float micro = weave
+				+ csNoise(bp * 46.0) * 0.36 * csBand(46.0, fw)
+				+ csNoise(bp * 13.0) * 0.32 * csBand(13.0, fw);
+			float bs = uDetail * (0.30 + 1.30 * smoothstep(0.36, 0.94, vSurf.x));
+			float fk = vFold.x * csBand(CS_FOLD_F, fw);
+			float h = bs * micro + uFoldDepth * fk * sin(csFoldPhase(bp, vBindP.y));
 			vec3 vp = -vViewPosition;
 			vec3 dpx = dFdx(vp);
 			vec3 dpy = dFdy(vp);
@@ -192,34 +246,48 @@ export function patchCharacterMaterial(m: THREE.MeshStandardMaterial): void {
 				float det2 = ax.x * ay.y - ax.y * ay.x;
 				if (abs(det2) > 1e-12) {
 					vec2 g = vec2(dhx * ay.y - dhy * ax.y, ax.x * dhy - ay.x * dhx) / det2;
-					g = clamp(g, vec2(-320.0), vec2(320.0));
-					float bs = uDetail * fade * (0.30 + 1.30 * smoothstep(0.36, 0.94, vSurf.x));
-					normal = normalize(N - bs * (T * g.x + B * g.y));
+					g = clamp(g, vec2(-2.4), vec2(2.4));
+					normal = normalize(N - (T * g.x + B * g.y));
 				}
 			}
 		}
 	}`
     );
 
-    // --- indirect: hemispheric probe + key wrap -------------------------------
+    // --- indirect: hemispheric probe + key wrap + cloth sheen -----------------
     // `irradiance` at this point holds only the ambient/hemisphere lights, and
-    // is consumed by RE_IndirectDiffuse below. Adding here is diffuse-only, so
-    // the probe cannot blow out a metal or helmet specular. `normal` is in VIEW
-    // space; `n * mat3(viewMatrix)` is transpose(V) * n, i.e. back to world.
+    // is consumed by RE_IndirectDiffuse below. `normal` is in VIEW space;
+    // `n * mat3(viewMatrix)` is transpose(V) * n, i.e. back to world.
+    //
+    // The wrap reads `directLight`, NOT directionalLights[0]: three's dir-light
+    // loop runs last and leaves directLight.color already multiplied by the
+    // shadow map, so a bot standing in a barn's shadow no longer gets ~4 units
+    // of unshadowed sun at its terminator (an inverted, glowing outline).
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <lights_fragment_end>',
       /* glsl */ `
 	{
 		vec3 wN = normalize(normal * mat3(viewMatrix));
 		float up = wN.y * 0.5 + 0.5;
-		irradiance += mix(uGndIrr, uSkyIrr, up * up) * vAO;
+		irradiance += mix(uGndIrr, uSkyIrr, up) * vAO;
 		#if ( NUM_DIR_LIGHTS > 0 )
 		{
-			vec3 L = normalize(directionalLights[0].direction);
-			float ndl = dot(normalize(normal), L);
+			vec3 nN = normalize(normal);
+			vec3 L = normalize(directLight.direction);
+			float ndl = dot(nN, L);
 			float wrapT = clamp((ndl + uWrap) / (1.0 + uWrap), 0.0, 1.0);
 			float lam = clamp(ndl, 0.0, 1.0);
-			irradiance += directionalLights[0].color * (max(0.0, wrapT - lam) * uWrapK);
+			// Skin (flagged by a negative rim weight) takes a red-shifted wrap: the
+			// cheap stand-in for subsurface scatter that stops a face reading as clay.
+			float skinK = step(vSurf.z, -1e-4);
+			irradiance += directLight.color * (max(0.0, wrapT - lam) * uWrapK * vAO)
+				* mix(vec3(1.0), vec3(1.0, 0.55, 0.40), skinK);
+			// Cloth sheen: a lit grazing lift tinted by the fabric itself.
+			float clothS = smoothstep(0.66, 0.86, vSurf.x) * (1.0 - vSurf.y);
+			float nv = clamp(dot(nN, normalize(vViewPosition)), 0.0, 1.0);
+			float gz = 1.0 - nv;
+			reflectedLight.directSpecular += directLight.color * sqrt(max(diffuseColor.rgb, vec3(0.0)))
+				* (uSheen * clothS * lam * gz * gz * gz);
 		}
 		#endif
 	}
@@ -233,9 +301,9 @@ export function patchCharacterMaterial(m: THREE.MeshStandardMaterial): void {
       /* glsl */ `#include <opaque_fragment>
 	{
 		float f = 1.0 - clamp(dot(normalize(normal), normalize(vViewPosition)), 0.0, 1.0);
-		gl_FragColor.rgb += uRim * (uRimK * vSurf.z * f * f * f);
+		gl_FragColor.rgb += uRim * (uRimK * abs(vSurf.z) * f * f * f);
 	}`
     );
   };
-  m.customProgramCacheKey = () => 'char-surf-4';
+  m.customProgramCacheKey = () => 'char-surf-8';
 }

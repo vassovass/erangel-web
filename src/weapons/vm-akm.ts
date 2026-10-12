@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { sweep, roundedRect, circleProfile, archProfile, place, adopt, tintGeo } from './vm-geometry';
+import { sweep, roundedRect, circleProfile, archProfile, place, adopt, tintGeo, densify } from './vm-geometry';
 import type { Pt, Station, SweepOpts } from './vm-geometry';
 
 // AKM built to real proportions in SIGHT-LINE SPACE:
@@ -38,8 +38,42 @@ const woodOpts = { uPerM: WOOD_U, vPerM: WOOD_V, wear: 0.13 };
 /** Cylinder along +Z (bore, pins, rivets). Anything over ~8 mm radius is a
  *  silhouette the player counts facets on, so it gets 20 segments; 4 mm pins
  *  and rivets stay cheap. */
+/** tintGeo with a per-vertex multiplier chosen from the vertex normal. */
+function tintByNormal(geo: THREE.BufferGeometry, f: (nx: number, ny: number, nz: number) => number): THREE.BufferGeometry {
+  const col = geo.getAttribute('color') as THREE.BufferAttribute;
+  const nrm = geo.getAttribute('normal') as THREE.BufferAttribute;
+  for (let i = 0; i < col.count; i++) {
+    const m = f(nrm.getX(i), nrm.getY(i), nrm.getZ(i));
+    col.setXYZ(i, col.getX(i) * m, col.getY(i), col.getZ(i) * m);
+  }
+  return geo;
+}
+
 function tube(r: number, z0: number, z1: number, seg = r > 0.008 ? 20 : 10, opts: Partial<SweepOpts> = {}): THREE.BufferGeometry {
   return sweep(circleProfile(r, seg), [{ z: z0 }, { z: z1 }], { ...metalOpts, ...opts });
+}
+
+/**
+ * Domed rivet head on a flank, seated so it stands ~1.2 mm proud of the face
+ * at |x| = face. Built along +z and turned with ry = side * PI/2, which maps
+ * +z OUTWARD on both flanks (review 1: a bare +PI/2 sent both sides to +x,
+ * burying the left cluster and pegging the right one 3-4 mm out). A 3-station
+ * dome instead of a flat-capped tube, so the head shades as a dome rather than
+ * a flat disc with a bright worn rim.
+ */
+function rivet(r: number, side: number, face: number, y: number, z: number): THREE.BufferGeometry {
+  return place(
+    sweep(
+      circleProfile(r, 8),
+      [
+        { z: 0, sx: 1, sy: 1 },
+        { z: 0.0011, sx: 0.92, sy: 0.92 },
+        { z: 0.0016, sx: 0.4, sy: 0.4 },
+      ],
+      { ...metalOpts, wear: 0.4, caps: [false, true] }
+    ),
+    { ry: (side * Math.PI) / 2, x: side * (face - 0.0004), y, z }
+  );
 }
 
 /** Bevelled box along +Z. */
@@ -86,7 +120,7 @@ export function buildAkm(): AkmParts {
   // ---------------------------------------------------------------- receiver
   metal.push(
     sweep(
-      roundedRect(0.036, 0.062, 0.005, 3),
+      densify(roundedRect(0.036, 0.062, 0.005, 3), 0.012),
       [
         { z: -0.104, sx: 1.03, sy: 0.98, oy: -0.067 },
         { z: -0.082, sx: 1.0, oy: -0.067 },
@@ -159,23 +193,38 @@ export function buildAkm(): AkmParts {
         ],
         { ...metalOpts, wear: 0.16 }
       ),
-      0.11
+      // 0.11 -> 0.45 (review wpnfix-1): the whole leaf at near-black, with
+      // matte forcing and specular occlusion on top, rendered as a formless
+      // black block in the hip frame. Only the notch's inner walls need black.
+      0.45
     )
   );
   // Square notch walls: r = 0.4 mm at 1 corner segment is a rectangle with a
   // break, not a rounded blob, and it silhouettes as machined steel.
+  //
+  // OVERNIGHT: the walls now run FULL WIDTH to the leaf's edges, so the top of
+  // the leaf IS the sight line with a U cut in it. Two 3.4 mm posts on a leaf
+  // whose top sat 4.3 mm lower read in ADS as a wide dark block with specks on
+  // top; a level bar with a notch reads as an iron sight. The cut is 5.2 mm
+  // (~30 px at the ADS pose) so there is daylight either side of the post.
+  const NOTCH_HALF = 0.0026;
+  const LEAF_HALF = 0.0105;
+  const wallW = LEAF_HALF - NOTCH_HALF;
   for (const sx of [-1, 1]) {
+    // Retinted BY NORMAL (review wpnfix-1): faces turned into the U gap stay
+    // near-black so the post still pops against the cut; the rear face, top
+    // and outer flank carry a dark-but-readable 0.45 so the leaf has planes.
     metal.push(
-      tintGeo(
+      tintByNormal(
         sweep(
-          roundedRect(0.0034, 0.0043, 0.0004, 1),
+          roundedRect(wallW, 0.0043, 0.0004, 1),
           [
-            { z: -0.021, ox: sx * 0.004, oy: NOTCH_FLOOR / 2 },
-            { z: -0.002, ox: sx * 0.004, oy: NOTCH_FLOOR / 2 },
+            { z: -0.021, ox: sx * (NOTCH_HALF + wallW / 2), oy: NOTCH_FLOOR / 2 },
+            { z: -0.002, ox: sx * (NOTCH_HALF + wallW / 2), oy: NOTCH_FLOOR / 2 },
           ],
           { ...metalOpts, wear: 0.14 }
         ),
-        0.11
+        (nx) => (sx * nx < -0.7 ? 0.08 : 0.45)
       )
     );
   }
@@ -198,7 +247,11 @@ export function buildAkm(): AkmParts {
       { ...metalOpts, caps: [false, false] }
     ).translate(0, BORE_Y, 0)
   );
-  metal.push(place(tube(0.0092, -0.325, -0.12, 20, { caps: [true, false] }), { y: -0.02 }));
+  // Gas tube only where a real AKM exposes it: gas block to handguard nose.
+  // Run full length (to -0.12) its top (y -0.0108) stood 3-6 mm proud of the
+  // upper handguard arch (top -0.014, -0.0166 at the tapered ends), so the
+  // hip frame showed a metal rod riding along the wood (review 1).
+  metal.push(place(tube(0.0092, -0.325, -0.286, 20, { caps: [true, true] }), { y: -0.02 }));
 
   // Gas block with the classic angled front face.
   metal.push(
@@ -313,7 +366,7 @@ export function buildAkm(): AkmParts {
 
   // ---------------------------------------------------------------- magazine
   const magSt = magProfileStations();
-  const magGeo = sweep(roundedRect(0.0268, 0.062, 0.006, 2), magSt, {
+  const magGeo = sweep(densify(roundedRect(0.0268, 0.062, 0.006, 2), 0.014), magSt, {
     ...metalOpts,
     uPerM: 4,
     wear: 0.19,
@@ -371,7 +424,7 @@ export function buildAkm(): AkmParts {
       [0.098, -0.058],
       [0.138, -0.084],
     ] as [number, number][]) {
-      metal.push(place(tube(0.0038, 0, 0.004, 8, { wear: 0.38 }), { ry: Math.PI / 2, x: sx * 0.0182, y, z }));
+      metal.push(rivet(0.0032, sx, 0.018, y, z));
     }
   }
   // sling swivels
@@ -451,9 +504,101 @@ export function buildAkm(): AkmParts {
     )
   );
 
+  // ------------------------------------------------- machined detail (overnight)
+  // The review read the gun as an untextured blockout: big clean slabs with no
+  // fabrication story. A stamped AKM is covered in it, and at viewmodel range
+  // each of these is several pixels: all merge into the existing metal draw
+  // (zero draw calls), and the AO bake turns every raised edge into a contact
+  // line.
+  //
+  // FRONT TRUNNION: the thick forged block at the front of the receiver,
+  // standing ~1 mm proud of the sheet with its own rivet cluster.
+  for (const side of [-1, 1]) {
+    metal.push(bar(0.0014, 0.05, -0.104, -0.078, side * 0.0185, -0.068, { wear: 0.3 }));
+    for (const y of [-0.05, -0.068, -0.086]) {
+      metal.push(rivet(0.003, side, 0.0192, y, -0.091));
+    }
+    // REAR TRUNNION rivet pair, behind the selector.
+    for (const y of [-0.06, -0.08]) {
+      metal.push(rivet(0.003, side, 0.018, y, 0.142));
+    }
+    // MAGWELL STAMPING: the oval dimple above the magazine well that every
+    // stamped AK carries (it guides the magazine). Built as a raised oval rim,
+    // which the AO bake reads as a recess at this scale.
+    metal.push(
+      tintGeo(
+        place(
+          sweep(
+            circleProfile(0.0062, 14),
+            [
+              { z: 0, sx: 2.6, sy: 1.0 },
+              { z: 0.0012, sx: 2.5, sy: 0.92 },
+            ],
+            { ...metalOpts, wear: 0.36 }
+          ),
+          { ry: (side * Math.PI) / 2, x: side * 0.0181, y: -0.079, z: -0.043 }
+        ),
+        0.82
+      )
+    );
+  }
+  // DUST-COVER transverse ribs at the rear (the AKM's stiffening pattern).
+  for (const z of [0.122, 0.134]) {
+    metal.push(
+      sweep(
+        archProfile(0.04, 0.022, 0.014, 7),
+        [
+          { z, sx: 1.03, sy: 1.045, oy: -0.044 },
+          { z: z + 0.0035, sx: 1.03, sy: 1.045, oy: -0.044 },
+        ],
+        { ...metalOpts, wear: 0.4 }
+      )
+    );
+  }
+  // GAS-TUBE VENTS: the row of relief holes just behind the gas block, the
+  // one place the gas tube is bare metal. Dark discs set into the tube flank.
+  for (const side of [-1, 1]) {
+    for (const z of [-0.306, -0.3]) {
+      metal.push(
+        tintGeo(place(tube(0.0021, 0, 0.0012, 10, { wear: 0 }), { ry: (side * Math.PI) / 2, x: side * 0.0088, y: -0.02, z }), 0.06)
+      );
+    }
+  }
+  // RECEIVER SPINE: the welded seam line along the bottom rail, catching the
+  // key light as a hard thin edge under the receiver flank.
+  for (const side of [-1, 1]) {
+    metal.push(bar(0.0012, 0.0018, -0.07, 0.128, side * 0.0181, -0.0955, { wear: 0.45 }));
+  }
+  // SELECTOR detent ridges on the long right-hand lever.
+  for (const z of [0.07, 0.078, 0.086]) {
+    metal.push(bar(0.0018, 0.022, z, z + 0.0035, 0.025, -0.05, { wear: 0.5 }));
+  }
+  // MAGAZINE: transverse reinforcement ribs pressed across the body sides.
+  for (const side of [-1, 1]) {
+    for (const [z, sy] of [
+      [0.03, 0.62],
+      [0.1, 0.62],
+    ] as [number, number][]) {
+      const s0 = magSt.find((m) => m.z >= z) ?? magSt[magSt.length - 1];
+      metal.push(
+        place(
+          sweep(
+            roundedRect(0.0028, 0.062 * sy, 0.001, 1),
+            [
+              { z, ox: side * 0.0134 * (s0.sx ?? 1), oy: s0.oy ?? 0 },
+              { z: z + 0.007, ox: side * 0.0134 * (s0.sx ?? 1), oy: s0.oy ?? 0 },
+            ],
+            { ...metalOpts, uPerM: 4, wear: 0.38 }
+          ),
+          { rx: Math.PI / 2, y: -0.088, z: -0.044 }
+        )
+      );
+    }
+  }
+
   // ---------------------------------------------------------------- woodwork
   // Lower handguard with finger swells (scale dips read as grooves).
-  const hgProfile: Pt[] = roundedRect(0.05, 0.042, 0.0065, 3);
+  const hgProfile: Pt[] = densify(roundedRect(0.05, 0.042, 0.0065, 3), 0.009);
   const groove = (z: number, s: number): Station => ({ z, sx: s, sy: s, oy: -0.077 });
   wood.push(
     sweep(

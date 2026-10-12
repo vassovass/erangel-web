@@ -51,7 +51,19 @@ declare global {
   interface Window {
     __SHOT_READY__?: boolean;
     __BENCH_RESULT__?: string;
-    __INFO__?: () => { calls: number; triangles: number };
+    /**
+     * Per-frame draw calls and triangles for the current pose, averaged over a
+     * few frames INCLUDING the post passes (resolves asynchronously).
+     */
+    __INFO__?: () => Promise<FrameInfo>;
+    /**
+     * Average renderer.info over `n` frames (default 20). Works in shot and
+     * game modes; NOT while a BenchFly is measuring (BenchFly resets
+     * renderer.info every frame, so the average reads ~calls/n and the closing
+     * reset pushes a bogus 0 sample into the bench). It reads the renderer the
+     * sky bake parks on __RS__. Resolves null when no renderer is parked yet.
+     */
+    __FRAMEINFO__?: (n?: number) => Promise<FrameInfo | null>;
     /** Re-pose without a reload (shot mode); returns false for an unknown pose. */
     __APPLY_POSE__?: (name: string) => boolean;
     /** The post pipeline, for in-page A/B of an effect without a reboot. */
@@ -76,16 +88,65 @@ export function applyPose(camera: THREE.PerspectiveCamera, hf: Heightfield, pose
   }
 }
 
+export interface FrameInfo {
+  calls: number;
+  triangles: number;
+  frames: number;
+}
+
+/**
+ * Real per-frame renderer cost. With the post composer on, renderer.info is
+ * reset by every internal render, so a plain read after the frame reports only
+ * the LAST full-screen pass (calls: 1). Freeze autoReset, count `n` frames,
+ * divide, restore. No per-frame cost: it runs only when called.
+ */
+export function measureFrameInfo(renderer: THREE.WebGLRenderer, n = 20): Promise<FrameInfo> {
+  const frames = Math.max(1, Math.floor(n));
+  return new Promise((resolve) => {
+    const info = renderer.info;
+    const prev = info.autoReset;
+    let f = -1;
+    const tick = () => {
+      f++;
+      // Start counting at a frame boundary, not mid-frame.
+      if (f === 0) {
+        info.autoReset = false;
+        info.reset();
+        requestAnimationFrame(tick);
+        return;
+      }
+      if (f >= frames) {
+        const out = {
+          calls: Math.round(info.render.calls / frames),
+          triangles: Math.round(info.render.triangles / frames),
+          frames,
+        };
+        info.autoReset = prev;
+        info.reset();
+        resolve(out);
+      } else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+// Installed at import so the bench, the game and the shots all share one
+// measurement. sky.ts parks { renderer, scene } on window.__RS__ during the
+// environment bake in every mode.
+if (typeof window !== 'undefined') {
+  window.__FRAMEINFO__ = (n = 20) => {
+    const rs = (window as unknown as { __RS__?: { renderer?: THREE.WebGLRenderer } }).__RS__;
+    return rs?.renderer ? measureFrameInfo(rs.renderer, n) : Promise.resolve(null);
+  };
+}
+
 /** Flags readiness after `frames` rendered frames (lets shadows/mips settle). */
 export function signalReadyAfter(frames: number, renderer: THREE.WebGLRenderer): void {
   let count = 0;
   const tick = () => {
     count++;
     if (count >= frames) {
-      window.__INFO__ = () => ({
-        calls: renderer.info.render.calls,
-        triangles: renderer.info.render.triangles,
-      });
+      window.__INFO__ = () => measureFrameInfo(renderer, 10);
       window.__SHOT_READY__ = true;
     } else {
       requestAnimationFrame(tick);

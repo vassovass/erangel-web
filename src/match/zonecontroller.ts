@@ -57,7 +57,9 @@ export class ZoneController {
 
   /** Seconds until the current wait ends (0 while shrinking). */
   get countdown(): number {
-    if (this.shrinking) return 0;
+    // After the last close phaseIndex runs past the table; a bare index here
+    // threw every tick and froze the match at its climax.
+    if (this.shrinking || this.finished) return 0;
     return Math.max(0, PHASES[this.phaseIndex].wait - this.t);
   }
 

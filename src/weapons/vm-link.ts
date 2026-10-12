@@ -41,4 +41,26 @@ export const vmLink = {
    * the flash is up, so the flash is the key rather than a bonus on top of one.
    */
   flashKey: 0,
+  /**
+   * World-space muzzle position, republished by Viewmodel.update AFTER this
+   * frame's camera and pose update (review wpn-8). The shot callback runs in
+   * fixedUpdate with last frame's pose, so the gun-attached flash layers read
+   * this in CombatFX.update instead of the spawn-time position.
+   */
+  muzzle: new THREE.Vector3(),
+  /** Bumped on every publish of `muzzle`; 0 = never published. */
+  muzzleSeq: 0,
+  /**
+   * The viewmodel's OWN projection (live references into its camera), set once
+   * a rig exists. The gun-attached flash layers draw INSIDE the viewmodel
+   * projection and depth band (review 1): drawn in the world projection they
+   * depth-tested against the rig's [0, 0.02] band and lost every pixel over the
+   * gun, including gas on the camera side of the brake, and the cone followed
+   * the world projection's vanishing point instead of the bore. null = no rig:
+   * the flash falls back to the world projection and flashScale.
+   */
+  vmProj: null as THREE.Matrix4 | null,
+  vmProjInv: null as THREE.Matrix4 | null,
+  /** Window-depth band the rig draws into (viewmodel.ts VM_DEPTH_RANGE_MAX). */
+  vmDepthMax: 0.02,
 };

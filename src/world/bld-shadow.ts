@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { quality } from '../core/settings';
+import { debugHooks, quality } from '../core/settings';
 import { terrainSurfaceY, type Heightfield } from '../gen/terraingen';
 
 // Sun shadowing and ground contact for the settlement layer, in two parts.
@@ -37,13 +37,124 @@ const _corner = new THREE.Vector3();
 const _dir = new THREE.Vector3();
 const _lightM = new THREE.Matrix4();
 const _viewM = new THREE.Matrix4();
+const _pos = new THREE.Vector3();
+const _quat = new THREE.Quaternion();
+const _scl = new THREE.Vector3();
+const _dq = new THREE.Quaternion();
+const _qPred = new THREE.Quaternion();
+const _pPred = new THREE.Vector3();
+const _axis = new THREE.Vector3();
+const _mPred = new THREE.Matrix4();
+const _one = new THREE.Vector3(1, 1, 1);
 
 /** Distance the shadow "camera" is pulled back along the sun vector, metres. */
 const LIGHT_DIST = 900;
 
-function fitSunShadowPre(sun: THREE.DirectionalLight, camera: THREE.Camera): void {
+// SHADOW CADENCE (quality.shadowEvery > 1, the play presets). main.ts turns
+// renderer.shadowMap.autoUpdate off and the fit below decides, every frame,
+// whether the map renders. On a skipped frame the receivers sample the previous
+// map through the matrix three stored with it (light.shadow.matrix only updates
+// when the map renders), so map and matrix always pair, and the bias pair is put
+// back to the values that map was rendered with. What a skipped frame cannot do
+// is shade a pixel the old box never covered: three's frustumTest returns "lit"
+// outside the box, so during a turn the leading screen edge would lose its cast
+// shadows every other frame. Two parts close that:
+//  - GUARD (correctness): before skipping, this frame's frustum corners are
+//    tested against the box the live map was rendered with. Any corner outside
+//    forces the map to render this frame, so a skip is only taken when it is
+//    exact.
+//  - PREDICT (keeps skips available while turning): a map that is going to be
+//    reused is fitted to the union of this frame's frustum and the frustum
+//    extrapolated 1.5 x (shadowEvery - 1) frames ahead from the last frame's
+//    rotation and translation. A parked camera extrapolates to itself, so a
+//    still (every review capture) is fitted exactly as before.
+// shadowEvery 1 (ultra/high) never enters either path.
+const PREDICT_GAIN = 1.5;
+/** Larger per-frame motion is a cut (re-pose, respawn), not a turn: no extrapolation. */
+const CUT_ANGLE = 0.5;
+const CUT_MOVE = 10;
+
+const cadence = {
+  valid: false,
+  sinceRender: 0,
+  view: new THREE.Matrix4(),
+  /** Snapped box of the live map in its light view: minX maxX minY maxY near far. */
+  box: [0, 0, 0, 0, 0, 0],
+  bias: 0,
+  normalBias: 0,
+  prevPos: new THREE.Vector3(),
+  prevQuat: new THREE.Quaternion(),
+  hasPrev: false,
+  /** Frame counters (read by the perf harness through window.__BSHADOW_CADENCE__). */
+  stats: { frames: 0, rendered: 0, skipped: 0, forced: 0 },
+};
+/** A/B switches for the motion test (debug builds only, see installSunShadowFit). */
+const cadenceCfg = { guard: true, predict: true };
+
+interface Bounds { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number }
+const _b: Bounds = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
+
+function resetBounds(b: Bounds): void {
+  b.minX = b.minY = b.minZ = Infinity;
+  b.maxX = b.maxY = b.maxZ = -Infinity;
+}
+
+/** Grows `b` by the truncated frustum of a camera placed at `world`, in light view space. */
+function addFrustum(
+  cam: THREE.PerspectiveCamera, world: THREE.Matrix4, dist: number,
+  yLo: number, yHi: number, view: THREE.Matrix4, b: Bounds,
+): void {
+  const tanH = Math.tan(THREE.MathUtils.degToRad(cam.fov * 0.5));
+  for (const d of [Math.max(cam.near, 0.5), dist]) {
+    const hh = tanH * d;
+    const hw = hh * cam.aspect;
+    for (let s = 0; s < 4; s++) {
+      const sx = s & 1 ? 1 : -1;
+      const sy = s & 2 ? 1 : -1;
+      _corner.set(sx * hw, sy * hh, -d).applyMatrix4(world);
+      _corner.y = Math.min(Math.max(_corner.y, yLo), yHi);
+      _corner.applyMatrix4(view);
+      if (_corner.x < b.minX) b.minX = _corner.x;
+      if (_corner.x > b.maxX) b.maxX = _corner.x;
+      if (_corner.y < b.minY) b.minY = _corner.y;
+      if (_corner.y > b.maxY) b.maxY = _corner.y;
+      if (_corner.z < b.minZ) b.minZ = _corner.z;
+      if (_corner.z > b.maxZ) b.maxZ = _corner.z;
+    }
+  }
+}
+
+function fitSunShadowPre(sun: THREE.DirectionalLight, camera: THREE.Camera, renderer: THREE.WebGLRenderer): void {
   const cam = camera as THREE.PerspectiveCamera;
   if (!cam.isPerspectiveCamera) return;
+  const sm = renderer.shadowMap;
+  const useCadence = sm.enabled && !sm.autoUpdate && quality.shadowEvery > 1;
+
+  // Last frame's motion (the prediction input), then remember this frame's pose.
+  cam.matrixWorld.decompose(_pos, _quat, _scl);
+  let predict = false;
+  if (cadence.hasPrev && useCadence && cadenceCfg.predict) {
+    _dq.copy(cadence.prevQuat).invert().premultiply(_quat); // q_now * q_prev^-1
+    if (_dq.w < 0) _dq.set(-_dq.x, -_dq.y, -_dq.z, -_dq.w);
+    const angle = 2 * Math.acos(Math.min(1, _dq.w));
+    const move = _pos.distanceTo(cadence.prevPos);
+    if (angle < CUT_ANGLE && move < CUT_MOVE && (angle > 1e-6 || move > 1e-6)) {
+      const k = PREDICT_GAIN * (quality.shadowEvery - 1);
+      if (angle > 1e-6) {
+        _axis.set(_dq.x, _dq.y, _dq.z).normalize();
+        _qPred.setFromAxisAngle(_axis, angle * k).multiply(_quat);
+      } else {
+        _qPred.copy(_quat);
+      }
+      _pPred.copy(_pos).sub(cadence.prevPos).multiplyScalar(k).add(_pos);
+      _mPred.compose(_pPred, _qPred, _one);
+      predict = true;
+    }
+  }
+  cadence.prevPos.copy(_pos);
+  cadence.prevQuat.copy(_quat);
+  cadence.hasPrev = true;
+  cadence.stats.frames++;
 
   // Unit vector TOWARD the sun, read off the light itself so this stays correct
   // whatever time of day the boot params asked for.
@@ -60,39 +171,51 @@ function fitSunShadowPre(sun: THREE.DirectionalLight, camera: THREE.Camera): voi
   // reads as architecture; 300 m at 0.4 m/texel reads as grey smudges.
   const dist = Math.min(quality.shadowDistance, Math.max(105, 74 + camH * 5.0 + pitchDown * 420));
 
+  // Vertical clamp, relative to the eye. This map carries the settlement layer
+  // only (landform self-shadowing is baked into the terrain control map), and
+  // nothing in the kit stands taller than ~9 m, so 24 m of headroom is generous
+  // - while an unclamped frustum at 105 m reaches +/-79 m and spends most of the
+  // texels on empty sky.
+  const yLo = cam.position.y - 13;
+  const yHi = cam.position.y + 24;
+
+  if (useCadence) {
+    cadence.sinceRender++;
+    const due = !cadence.valid || cadence.sinceRender >= quality.shadowEvery;
+    if (!due) {
+      let covered = true;
+      if (cadenceCfg.guard) {
+        resetBounds(_b);
+        addFrustum(cam, cam.matrixWorld, dist, yLo, yHi, cadence.view, _b);
+        const bx = cadence.box;
+        covered = _b.minX >= bx[0] && _b.maxX <= bx[1] && _b.minY >= bx[2] && _b.maxY <= bx[3] &&
+          -_b.maxZ >= bx[4] && -_b.minZ <= bx[5];
+      }
+      if (covered) {
+        sm.needsUpdate = false;
+        sun.shadow.bias = cadence.bias;
+        sun.shadow.normalBias = cadence.normalBias;
+        cadence.stats.skipped++;
+        return;
+      }
+      cadence.stats.forced++;
+    }
+    sm.needsUpdate = true;
+    cadence.sinceRender = 0;
+  }
+  cadence.stats.rendered++;
+
   _target.set(cam.position.x, 0, cam.position.z);
   _eye.copy(_dir).multiplyScalar(LIGHT_DIST).add(_target);
   _lightM.lookAt(_eye, _target, UP);
   _lightM.setPosition(_eye);
   _viewM.copy(_lightM).invert();
 
-  // Vertical clamp, relative to the eye. This map carries the settlement layer
-  // only (landform self-shadowing is baked into the terrain control map), and
-  // nothing in the kit stands taller than ~9 m, so 24 m of headroom is generous
-  // — while an unclamped frustum at 105 m reaches +/-79 m and spends most of the
-  // texels on empty sky.
-  const yLo = cam.position.y - 13;
-  const yHi = cam.position.y + 24;
-
-  const tanH = Math.tan(THREE.MathUtils.degToRad(cam.fov * 0.5));
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const d of [Math.max(cam.near, 0.5), dist]) {
-    const hh = tanH * d;
-    const hw = hh * cam.aspect;
-    for (let s = 0; s < 4; s++) {
-      const sx = s & 1 ? 1 : -1;
-      const sy = s & 2 ? 1 : -1;
-      _corner.set(sx * hw, sy * hh, -d).applyMatrix4(cam.matrixWorld);
-      _corner.y = Math.min(Math.max(_corner.y, yLo), yHi);
-      _corner.applyMatrix4(_viewM);
-      if (_corner.x < minX) minX = _corner.x;
-      if (_corner.x > maxX) maxX = _corner.x;
-      if (_corner.y < minY) minY = _corner.y;
-      if (_corner.y > maxY) maxY = _corner.y;
-      if (_corner.z < minZ) minZ = _corner.z;
-      if (_corner.z > maxZ) maxZ = _corner.z;
-    }
-  }
+  resetBounds(_b);
+  addFrustum(cam, cam.matrixWorld, dist, yLo, yHi, _viewM, _b);
+  if (predict) addFrustum(cam, _mPred, dist, yLo, yHi, _viewM, _b);
+  let { minX, maxX, minY, maxY } = _b;
+  const { minZ, maxZ } = _b;
   if (!isFinite(minX) || !isFinite(minZ)) return;
 
   // Snap to whole shadow texels so the box does not swim under camera motion.
@@ -120,6 +243,17 @@ function fitSunShadowPre(sun: THREE.DirectionalLight, camera: THREE.Camera): voi
   // ~1 texel of normal offset. Above that a 0.14 m fence post is offset clean
   // off its own shadow; below it a 30 cm-tessellated plaster wall acnes.
   sun.shadow.normalBias = Math.min(0.14, Math.max(0.02, texel));
+
+  if (useCadence) {
+    cadence.valid = true;
+    cadence.view.copy(_viewM);
+    const bx = cadence.box;
+    bx[0] = minX; bx[1] = maxX; bx[2] = minY; bx[3] = maxY; bx[4] = cs.near; bx[5] = cs.far;
+    cadence.bias = sun.shadow.bias;
+    cadence.normalBias = sun.shadow.normalBias;
+  } else {
+    cadence.valid = false;
+  }
 
   sun.target.position.copy(_target);
   sun.position.copy(_eye);
@@ -161,9 +295,12 @@ export function installSunShadowFit(group: THREE.Object3D): void {
     const prev = scene.onBeforeRender as unknown as SceneHook;
     const next: SceneHook = function (this: THREE.Scene, renderer, sc, camera, rt) {
       prev.call(this, renderer, sc, camera, rt);
-      fitSunShadowPre(found, camera);
+      fitSunShadowPre(found, camera, renderer);
     };
     scene.onBeforeRender = next as unknown as THREE.Object3D['onBeforeRender'];
+    if (!debugHooks) return;
+    // Debug builds only (shot/bench mode or ?debug): cadence A/B switches and counters.
+    (window as unknown as Record<string, unknown>).__BSHADOW_CADENCE__ = { cfg: cadenceCfg, stats: cadence.stats };
     (window as unknown as Record<string, unknown>).__BSHADOW__ = (px = 0, py = 0, pz = 0) => {
       const cs = found.shadow.camera;
       // Light-space depth of a probe point, so a capture can prove the village

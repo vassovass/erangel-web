@@ -45,7 +45,10 @@ export function eyeOf(c: Combatant, out: THREE.Vector3): THREE.Vector3 {
 
 /** Centre of mass — what a bot actually aims at and rays against. */
 export function chestOf(c: Combatant, out: THREE.Vector3): THREE.Vector3 {
-  return out.set(c.pos.x, c.pos.y + c.eyeHeight * 0.78, c.pos.z);
+  // Stance-aware (review-1 blocker): a fixed 38 cm under the eye is the
+  // sternum standing (1.30 m at eye 1.68) AND crouched (0.67 m at 1.05). The
+  // old eye * 0.78 put a crouched target's aim point at the chin.
+  return out.set(c.pos.x, c.pos.y + Math.max(0.3, c.eyeHeight - 0.38), c.pos.z);
 }
 
 /**
